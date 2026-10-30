@@ -1,0 +1,29 @@
+# Pushing a tag like v1.2.3 publishes the release that sites update from.
+name: Release
+on:
+  push:
+    tags: ['v*.*.*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the plugin version matches the tag
+        run: |
+          version=$(sed -n 's/^ \* Version: *//p' ai-bridge/ai-bridge.php | tr -d '\r')
+          constant=$(sed -n "s/^define('AI_BRIDGE_VERSION', '\(.*\)');.*/\1/p" ai-bridge/ai-bridge.php | tr -d '\r')
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ] || [ "$constant" != "$tag" ]; then
+            echo "Tag $tag, plugin header $version, constant $constant: they must all match."
+            exit 1
+          fi
+      - name: Check PHP syntax
+        run: find ai-bridge -name '*.php' -print0 | xargs -0 -n1 php -l
+      - name: Build the package
+        run: zip -r ai-bridge.zip ai-bridge
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" ai-bridge.zip --generate-notes

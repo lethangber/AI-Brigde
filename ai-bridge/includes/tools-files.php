@@ -1,0 +1,405 @@
+<?php
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+add_action('ai_bridge_register_tools', 'ai_bridge_register_file_tools');
+
+function ai_bridge_register_file_tools()
+{
+    $path = ['type' => 'string', 'description' => 'Absolute path, or relative to the WordPress root.'];
+
+    AI_Bridge_Tools::add('file_list', 'read', 'List a directory. Secret files appear by name but need the full scope to open.', [
+        'path' => $path,
+        'recursive' => ['type' => 'boolean'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 5000],
+    ], ['path'], 'ai_bridge_file_list');
+
+    AI_Bridge_Tools::add('file_read', 'read', 'Read a file. Text can be read by line range; binary files come back as base64. wp-config.php, .env, keys and backups need the full scope.', [
+        'path' => $path,
+        'offset' => ['type' => 'integer', 'minimum' => 1, 'description' => 'First line, starting at 1.'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'description' => 'Number of lines.'],
+    ], ['path'], 'ai_bridge_file_read');
+
+    AI_Bridge_Tools::add('file_search', 'read', 'Search text inside files under a directory.', [
+        'path' => $path,
+        'query' => ['type' => 'string', 'minLength' => 1],
+        'regex' => ['type' => 'boolean', 'description' => 'Treat query as a PCRE pattern body.'],
+        'extensions' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'For example ["php","css"].'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000],
+    ], ['path', 'query'], 'ai_bridge_file_search');
+
+    AI_Bridge_Tools::add('file_write', 'full', 'Create or replace a file anywhere in the installation. Backs up the old version. PHP with a syntax error is refused unless skip_syntax_check is true.', [
+        'path' => $path,
+        'content' => ['type' => 'string'],
+        'encoding' => ['type' => 'string', 'enum' => ['utf8', 'base64']],
+        'skip_syntax_check' => ['type' => 'boolean'],
+    ], ['path', 'content'], 'ai_bridge_file_write', true);
+
+    AI_Bridge_Tools::add('file_edit', 'full', 'Replace exact text in a file. old_text must be unique unless replace_all is true. Backs up the old version and checks PHP syntax.', [
+        'path' => $path,
+        'old_text' => ['type' => 'string', 'minLength' => 1],
+        'new_text' => ['type' => 'string'],
+        'replace_all' => ['type' => 'boolean'],
+    ], ['path', 'old_text', 'new_text'], 'ai_bridge_file_edit', true);
+
+    AI_Bridge_Tools::add('file_move', 'full', 'Move or rename a file or directory. Refuses to overwrite.', [
+        'from' => $path,
+        'to' => $path,
+    ], ['from', 'to'], 'ai_bridge_file_move', true);
+
+    AI_Bridge_Tools::add('file_delete', 'full', 'Delete a file (backed up first), or a directory with recursive=true (NOT backed up). Core folders such as wp-admin and wp-content are refused.', [
+        'path' => $path,
+        'recursive' => ['type' => 'boolean'],
+    ], ['path'], 'ai_bridge_file_delete', true);
+
+    AI_Bridge_Tools::add('backup_list', 'read', 'List the automatic file backups, newest first.', [
+        'path_contains' => ['type' => 'string'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 500],
+    ], [], 'ai_bridge_backup_list');
+
+    AI_Bridge_Tools::add('backup_restore', 'full', 'Put a backed up file back in place. The version it replaces is backed up too.', [
+        'id' => ['type' => 'string'],
+    ], ['id'], 'ai_bridge_backup_restore', true);
+}
+
+/**
+ * @return string|WP_Error
+ */
+function ai_bridge_readable_path($raw)
+{
+    $path = AI_Bridge_Paths::resolve($raw);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (AI_Bridge_Paths::is_secret($path) && !AI_Bridge_Auth::has_scope('full')) {
+        return new WP_Error('secret_file', 'Reading this file needs the full scope: ' . $path);
+    }
+    return $path;
+}
+
+/**
+ * @return string|null Syntax error message, if any.
+ */
+function ai_bridge_php_syntax_error($path, $content)
+{
+    if (!preg_match('/\.(php|phtml)$/i', $path) || !function_exists('token_get_all')) {
+        return null;
+    }
+    try {
+        token_get_all($content, TOKEN_PARSE);
+    } catch (ParseError $e) {
+        return sprintf('PHP syntax error on line %d: %s', $e->getLine(), $e->getMessage());
+    }
+    return null;
+}
+
+/**
+ * Writes through a temporary file so a request never sees a half-written PHP file.
+ *
+ * @return true|WP_Error
+ */
+function ai_bridge_atomic_write($path, $content)
+{
+    if (!is_dir(dirname($path)) && !wp_mkdir_p(dirname($path))) {
+        return new WP_Error('mkdir_failed', 'Could not create: ' . dirname($path));
+    }
+    $temp = $path . '.aib-' . bin2hex(random_bytes(4)) . '.tmp';
+    if (file_put_contents($temp, $content, LOCK_EX) === false) {
+        return new WP_Error('write_failed', 'Could not write: ' . $path);
+    }
+    @chmod($temp, is_file($path) ? (fileperms($path) & 0777) : 0644);
+    if (!@rename($temp, $path)) {
+        @unlink($temp);
+        return new WP_Error('write_failed', 'Could not replace: ' . $path);
+    }
+    if (function_exists('opcache_invalidate')) {
+        @opcache_invalidate($path, true);
+    }
+    return true;
+}
+
+function ai_bridge_file_list($args)
+{
+    $path = ai_bridge_readable_path($args['path']);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!is_dir($path)) {
+        return new WP_Error('not_a_directory', 'Not a directory: ' . $path);
+    }
+
+    $limit = (int) ($args['limit'] ?? 500);
+    $inner = new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS);
+    $iterator = !empty($args['recursive']) ? new RecursiveIteratorIterator($inner, RecursiveIteratorIterator::SELF_FIRST) : $inner;
+
+    $entries = [];
+    $truncated = false;
+    foreach ($iterator as $item) {
+        if (count($entries) >= $limit) {
+            $truncated = true;
+            break;
+        }
+        $entries[] = [
+            'path' => wp_normalize_path($item->getPathname()),
+            'type' => $item->isDir() ? 'dir' : 'file',
+            'size' => $item->isFile() ? $item->getSize() : null,
+            'modified' => gmdate('c', $item->getMTime()),
+        ];
+    }
+    return ['entries' => $entries, 'truncated' => $truncated];
+}
+
+function ai_bridge_file_read($args)
+{
+    $path = ai_bridge_readable_path($args['path']);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!is_file($path)) {
+        return new WP_Error('not_found', 'File not found: ' . $path);
+    }
+
+    $size = filesize($path);
+    $max = (int) apply_filters('ai_bridge_max_read_bytes', 5 * MB_IN_BYTES);
+    if ($size > $max) {
+        return new WP_Error('file_too_large', sprintf('File is %d bytes; the limit is %d. Use file_search or php_execute.', $size, $max));
+    }
+
+    $content = file_get_contents($path);
+    if ($content === false) {
+        return new WP_Error('read_failed', 'Could not read: ' . $path);
+    }
+    if (strpos($content, "\0") !== false || preg_match('//u', $content) !== 1) {
+        return ['path' => $path, 'size' => $size, 'encoding' => 'base64', 'content' => base64_encode($content)];
+    }
+
+    $result = ['path' => $path, 'size' => $size, 'encoding' => 'utf8'];
+    if (isset($args['offset']) || isset($args['limit'])) {
+        $lines = explode("\n", $content);
+        $offset = (int) ($args['offset'] ?? 1);
+        $result['total_lines'] = count($lines);
+        $result['first_line'] = $offset;
+        $content = implode("\n", array_slice($lines, $offset - 1, isset($args['limit']) ? (int) $args['limit'] : null));
+    }
+    $result['content'] = $content;
+    return $result;
+}
+
+function ai_bridge_file_search($args)
+{
+    $root = ai_bridge_readable_path($args['path']);
+    if (is_wp_error($root)) {
+        return $root;
+    }
+    if (!is_dir($root)) {
+        return new WP_Error('not_a_directory', 'Not a directory: ' . $root);
+    }
+
+    $query = (string) $args['query'];
+    $pattern = !empty($args['regex']) ? '~' . str_replace('~', '\~', $query) . '~' : '~' . preg_quote($query, '~') . '~i';
+    if (@preg_match($pattern, '') === false) {
+        return new WP_Error('invalid_regex', 'Invalid regular expression.');
+    }
+
+    $limit = (int) ($args['limit'] ?? 100);
+    $extensions = array_map('strtolower', $args['extensions'] ?? []);
+    $can_read_secrets = AI_Bridge_Auth::has_scope('full');
+    $deadline = microtime(true) + 20;
+
+    $filter = new RecursiveCallbackFilterIterator(
+        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+        static function ($item) {
+            return !($item->isDir() && in_array($item->getFilename(), ['.git', 'node_modules'], true));
+        },
+    );
+
+    $matches = [];
+    $complete = true;
+    foreach (new RecursiveIteratorIterator($filter) as $file) {
+        if (microtime(true) > $deadline || count($matches) >= $limit) {
+            $complete = false;
+            break;
+        }
+        if (!$file->isFile() || $file->getSize() > 2 * MB_IN_BYTES) {
+            continue;
+        }
+        $name = wp_normalize_path($file->getPathname());
+        if ($extensions && !in_array(strtolower($file->getExtension()), $extensions, true)) {
+            continue;
+        }
+        if (AI_Bridge_Backup::is_backup_path($name) || (!$can_read_secrets && AI_Bridge_Paths::is_secret($name))) {
+            continue;
+        }
+
+        $handle = @fopen($name, 'r');
+        if (!$handle) {
+            continue;
+        }
+        $number = 0;
+        while (($line = fgets($handle)) !== false && count($matches) < $limit) {
+            $number++;
+            if (preg_match($pattern, $line)) {
+                $matches[] = ['path' => $name, 'line' => $number, 'text' => substr(rtrim($line), 0, 500)];
+            }
+        }
+        fclose($handle);
+    }
+    return ['matches' => $matches, 'complete' => $complete];
+}
+
+function ai_bridge_file_write($args)
+{
+    $path = AI_Bridge_Paths::resolve($args['path']);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (is_dir($path)) {
+        return new WP_Error('is_directory', 'This path is a directory: ' . $path);
+    }
+
+    $content = (string) $args['content'];
+    if (($args['encoding'] ?? 'utf8') === 'base64') {
+        $content = base64_decode($content, true);
+        if ($content === false) {
+            return new WP_Error('invalid_base64', 'content is not valid base64.');
+        }
+    }
+
+    if (empty($args['skip_syntax_check'])) {
+        $syntax_error = ai_bridge_php_syntax_error($path, $content);
+        if ($syntax_error) {
+            return new WP_Error('php_syntax_error', $syntax_error . ' The file was not changed.');
+        }
+    }
+
+    $backup = AI_Bridge_Backup::save($path);
+    if (is_wp_error($backup)) {
+        return $backup;
+    }
+    $written = ai_bridge_atomic_write($path, $content);
+    if (is_wp_error($written)) {
+        return $written;
+    }
+    return ['path' => $path, 'bytes' => strlen($content), 'backup_id' => $backup];
+}
+
+function ai_bridge_file_edit($args)
+{
+    $path = AI_Bridge_Paths::resolve($args['path']);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!is_file($path)) {
+        return new WP_Error('not_found', 'File not found: ' . $path);
+    }
+
+    $content = (string) file_get_contents($path);
+    $count = substr_count($content, (string) $args['old_text']);
+    if ($count === 0) {
+        return new WP_Error('text_not_found', 'old_text was not found in the file.');
+    }
+    if ($count > 1 && empty($args['replace_all'])) {
+        return new WP_Error('text_not_unique', sprintf('old_text occurs %d times. Add surrounding text or set replace_all.', $count));
+    }
+
+    $updated = str_replace((string) $args['old_text'], (string) $args['new_text'], $content);
+    $syntax_error = ai_bridge_php_syntax_error($path, $updated);
+    if ($syntax_error) {
+        return new WP_Error('php_syntax_error', $syntax_error . ' The file was not changed.');
+    }
+
+    $backup = AI_Bridge_Backup::save($path);
+    if (is_wp_error($backup)) {
+        return $backup;
+    }
+    $written = ai_bridge_atomic_write($path, $updated);
+    if (is_wp_error($written)) {
+        return $written;
+    }
+    return ['path' => $path, 'replacements' => $count, 'backup_id' => $backup];
+}
+
+function ai_bridge_file_move($args)
+{
+    $from = AI_Bridge_Paths::resolve($args['from']);
+    if (is_wp_error($from)) {
+        return $from;
+    }
+    $to = AI_Bridge_Paths::resolve($args['to']);
+    if (is_wp_error($to)) {
+        return $to;
+    }
+    if (!file_exists($from)) {
+        return new WP_Error('not_found', 'Not found: ' . $from);
+    }
+    if (file_exists($to)) {
+        return new WP_Error('already_exists', 'Destination already exists: ' . $to);
+    }
+    if (is_dir($from) && AI_Bridge_Paths::is_protected_dir($from)) {
+        return new WP_Error('protected_directory', 'This core folder cannot be moved: ' . $from);
+    }
+    if (!is_dir(dirname($to)) && !wp_mkdir_p(dirname($to))) {
+        return new WP_Error('mkdir_failed', 'Could not create: ' . dirname($to));
+    }
+    if (!@rename($from, $to)) {
+        return new WP_Error('move_failed', 'Could not move the path.');
+    }
+    return ['from' => $from, 'to' => $to];
+}
+
+function ai_bridge_file_delete($args)
+{
+    $path = AI_Bridge_Paths::resolve($args['path']);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!file_exists($path)) {
+        return new WP_Error('not_found', 'Not found: ' . $path);
+    }
+
+    if (is_dir($path)) {
+        if (AI_Bridge_Paths::is_protected_dir($path)) {
+            return new WP_Error('protected_directory', 'This core folder cannot be deleted: ' . $path);
+        }
+        if (empty($args['recursive'])) {
+            return new WP_Error('is_directory', 'This is a directory. Set recursive=true to delete it; it will not be backed up.');
+        }
+        $iterator = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($iterator as $item) {
+            // A symlink is removed as a link; its target is left alone.
+            if ($item->isDir() && !$item->isLink()) {
+                rmdir($item->getPathname());
+            } else {
+                unlink($item->getPathname());
+            }
+        }
+        if (!rmdir($path)) {
+            return new WP_Error('delete_failed', 'Could not delete: ' . $path);
+        }
+        return ['deleted' => $path, 'type' => 'dir', 'backup_id' => null];
+    }
+
+    $backup = AI_Bridge_Backup::save($path);
+    if (is_wp_error($backup)) {
+        return $backup;
+    }
+    if (!unlink($path)) {
+        return new WP_Error('delete_failed', 'Could not delete: ' . $path);
+    }
+    return ['deleted' => $path, 'type' => 'file', 'backup_id' => $backup];
+}
+
+function ai_bridge_backup_list($args)
+{
+    return AI_Bridge_Backup::list_all((string) ($args['path_contains'] ?? ''), (int) ($args['limit'] ?? 50));
+}
+
+function ai_bridge_backup_restore($args)
+{
+    return AI_Bridge_Backup::restore((string) $args['id']);
+}

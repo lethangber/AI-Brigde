@@ -1,0 +1,35 @@
+# Throwaway WordPress for the end-to-end test. Nothing here is meant for a real site.
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_ROOT_PASSWORD: test
+      MARIADB_DATABASE: wp
+  wordpress:
+    image: wordpress:php8.2-apache
+    depends_on: [db]
+    ports: ["8089:80"]
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: root
+      WORDPRESS_DB_PASSWORD: test
+      WORDPRESS_DB_NAME: wp
+      WP_ENVIRONMENT_TYPE: local
+    volumes:
+      - wp:/var/www/html
+      - ../ai-bridge:/var/www/html/wp-content/plugins/ai-bridge:ro
+  cli:
+    image: wordpress:cli-php8.2
+    depends_on: [wordpress]
+    user: "33:33"
+    environment:
+      WORDPRESS_DB_HOST: db
+      WORDPRESS_DB_USER: root
+      WORDPRESS_DB_PASSWORD: test
+      WORDPRESS_DB_NAME: wp
+      WP_ENVIRONMENT_TYPE: local
+    volumes:
+      - wp:/var/www/html
+      - ../ai-bridge:/var/www/html/wp-content/plugins/ai-bridge:ro
+volumes:
+  wp:
