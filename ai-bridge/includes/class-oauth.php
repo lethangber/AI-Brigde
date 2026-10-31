@@ -186,7 +186,7 @@ class AI_Bridge_OAuth
     public static function redirect_uri_is_valid($uri)
     {
         $parts = wp_parse_url($uri);
-        if (!is_array($parts) || empty($parts['scheme']) || isset($parts['fragment'])) {
+        if (!is_array($parts) || empty($parts['scheme']) || isset($parts['fragment']) || isset($parts['user']) || isset($parts['pass']) || preg_match('/[\x00-\x20\x7f]/', $uri)) {
             return false;
         }
         $scheme = strtolower($parts['scheme']);
@@ -332,7 +332,7 @@ class AI_Bridge_OAuth
         $target = wp_parse_url($redirect_uri);
         $destination = $target['host'] ?? (($target['scheme'] ?? '') . '://');
         $scopes = [
-            'read' => __('Read: inspect the site, read-only SQL', 'ai-bridge'),
+            'read' => __('Read: inspect site content and non-secret files', 'ai-bridge'),
             'content' => __('Content: read, plus posts, pages and media', 'ai-bridge'),
             'full' => __('Full: everything, including files, SQL writes and PHP', 'ai-bridge'),
         ];

@@ -67,6 +67,7 @@ class AI_Bridge_Auth
      */
     public static function authenticate(WP_REST_Request $request)
     {
+        self::$context = null;
         if (!self::is_enabled()) {
             return new WP_Error('ai_bridge_disabled', 'AI Bridge is turned off on this site.', ['status' => 503]);
         }
@@ -150,11 +151,24 @@ class AI_Bridge_Auth
         }
         $allowed = apply_filters('ai_bridge_allowed_origins', [home_url(), site_url()]);
         foreach ($allowed as $candidate) {
-            if (wp_parse_url($candidate, PHP_URL_HOST) === wp_parse_url($origin, PHP_URL_HOST)) {
+            if (self::normalized_origin($origin) !== null && self::normalized_origin($candidate) === self::normalized_origin($origin)) {
                 return null;
             }
         }
         return new WP_Error('ai_bridge_bad_origin', 'This Origin is not allowed.', ['status' => 403]);
+    }
+
+    private static function normalized_origin($url)
+    {
+        $p = wp_parse_url($url);
+        if (!is_array($p) || empty($p['host']) || empty($p['scheme']) || isset($p['user']) || isset($p['pass'])) {
+            return null;
+        }
+        $scheme = strtolower($p['scheme']);
+        if (!in_array($scheme, ['http', 'https'], true)) {
+            return null;
+        }
+        return $scheme . '://' . strtolower($p['host']) . ':' . ($p['port'] ?? ($scheme === 'https' ? 443 : 80));
     }
 
     /**

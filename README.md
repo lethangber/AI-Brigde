@@ -40,7 +40,7 @@ git push origin v1.0.1
 
 | Scope | Can do |
 | --- | --- |
-| `read` | Inspect files except secrets, read-only SQL, list posts, users, plugins and themes |
+| `read` | Inspect files except secrets, SQL (Full scope), list posts, users, plugins and themes |
 | `content` | `read`, plus create, edit and delete posts and pages, and upload media |
 | `full` | Everything: write any file, change the database, run PHP and WP-CLI, install plugins and themes, read secrets |
 
@@ -78,3 +78,22 @@ Needs Docker and Node. This creates a throwaway site, runs `tests/e2e.mjs`, and 
 ```bash
 sh tests/run.sh
 ```
+
+
+## 1.1.0
+
+Author: **thang.me by me-toolkit.com** — https://me-toolkit.com
+
+- Codex Desktop / CLI: browser OAuth login and native HTTP TOML for tokens/Application Passwords. Existing bridge configurations continue to work.
+- Security: exact scheme/host/port Origin checks; reset authentication context per request; SQL requires Full scope; fail closed when a SQL (Full scope) transaction cannot start; reject credential-bearing/control-character OAuth redirects; redact executable payloads and authentication headers from new audit records.
+- Includes 1.0.1 runtime diagnostics, native Elementor CSS regeneration and correct MCP error reporting.
+
+### Codex login
+
+Select **Codex Desktop / CLI → OAuth** in WordPress → AI Bridge. Run the generated `codex mcp add ... --url ...` and `codex mcp login ...` commands. Approve access in WordPress, then start a new Codex chat. Token and Application Password alternatives generate native HTTP settings for `~/.codex/config.toml`; never commit generated credentials. Existing connections need not be replaced.
+
+Official configuration reference: https://developers.openai.com/codex/mcp
+
+### Security scope change
+
+`db_query` now requires **Full**, including SELECT. Database read access can expose credentials; read-only transactions are not a confidentiality boundary. Read/Content still provide private posts, metadata and non-secret files, so issue them only to trusted clients. Old audit records are not rewritten by this upgrade. Full access intentionally permits arbitrary PHP and site administration; this plugin is not a sandbox.

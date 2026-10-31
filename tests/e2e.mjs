@@ -55,12 +55,17 @@ check('batch', Array.isArray(r.json) && r.json.length === 2, r.text);
 const getRes = await fetch(endpoint, { headers: { Authorization: `Bearer ${fullToken}` } });
 check('GET -> 405', getRes.status === 405, getRes.status);
 
+const own = new URL(endpoint);
+r = await post({jsonrpc:'2.0',id:1,method:'ping'}, fullToken, {Origin: own.protocol + '//' + own.hostname + ':65534'});
+check('same host different port denied', r.status === 403);
 // Scopes
 const names = async (token) => (await rpc('tools/list', {}, token)).json.result.tools.map((t) => t.name);
 const fullNames = await names(fullToken);
 const readNames = await names(readToken);
 const contentNames = await names(contentToken);
 check('full sees php_execute', fullNames.includes('php_execute'));
+check('restricted scopes hide SQL', !readNames.includes('db_query') && !contentNames.includes('db_query'));
+for (const token of [readToken, contentToken]) { const denied = await tool('db_query', {sql:'SELECT 1'}, token); check('restricted SQL denied', denied.isError === true); }
 check('read does not see php_execute', !readNames.includes('php_execute'));
 check('read does not see post_save', !readNames.includes('post_save'));
 check('content sees post_save, not file_write', contentNames.includes('post_save') && !contentNames.includes('file_write'));
@@ -82,6 +87,14 @@ check('unknown tool -> -32602', r.json?.error?.code === -32602, r.text);
 // Site
 t = await tool('site_info', {}, readToken);
 check('site_info', t.data?.table_prefix && t.data.connection.scope === 'read', JSON.stringify(t));
+
+// Runtime diagnostics and optional Elementor support.
+t = await tool('runtime_info', {});
+check('runtime_info reports WP-CLI capability', typeof t.data?.wp_cli_available === 'boolean' && typeof t.data?.proc_open === 'boolean', JSON.stringify(t));
+t = await tool('runtime_info', {}, readToken);
+check('read scope cannot inspect process diagnostics', t.isError === true, JSON.stringify(t));
+t = await tool('elementor_flush_css', {});
+check('missing Elementor fails cleanly', t.isError === true && String(t.data).includes('Elementor'), JSON.stringify(t));
 
 // Files
 const f = 'wp-content/aib-test/hello.txt';
@@ -139,14 +152,14 @@ t = await tool('db_describe', { table: `${prefix}posts` }, readToken);
 check('db_describe', t.data?.columns?.length > 5, JSON.stringify(t).slice(0, 200));
 t = await tool('db_describe', { table: 'x` ; DROP TABLE y' }, readToken);
 check('db_describe rejects unknown table', t.isError === true);
-t = await tool('db_query', { sql: `SELECT option_value FROM ${prefix}options WHERE option_name = 'siteurl'` }, readToken);
+t = await tool('db_query', { sql: `SELECT option_value FROM ${prefix}options WHERE option_name = 'siteurl'` }, fullToken);
 check('db_query SELECT', t.data?.rows?.length === 1, JSON.stringify(t));
-t = await tool('db_query', { sql: "SELECT ';' AS semi" }, readToken);
+t = await tool('db_query', { sql: "SELECT ';' AS semi" }, fullToken);
 check('db_query allows ; inside a string', t.data?.rows?.[0]?.semi === ';', JSON.stringify(t));
 
-t = await tool('db_query', { sql: `SHOW CREATE TABLE ${prefix}posts` }, readToken);
+t = await tool('db_query', { sql: `SHOW CREATE TABLE ${prefix}posts` }, fullToken);
 check('db_query allows SHOW CREATE TABLE', t.data?.rows?.length === 1, JSON.stringify(t).slice(0, 200));
-t = await tool('db_query', { sql: "SELECT REPLACE('abc', 'a', 'x') AS v" }, readToken);
+t = await tool('db_query', { sql: "SELECT REPLACE('abc', 'a', 'x') AS v" }, fullToken);
 check('db_query allows the REPLACE() function', t.data?.rows?.[0]?.v === 'xbc', JSON.stringify(t));
 
 const refusedSql = [
@@ -162,7 +175,7 @@ const refusedSql = [
   `WITH c AS (SELECT 1) DELETE FROM ${prefix}options WHERE 1=0`,
 ];
 for (const sql of refusedSql) {
-  t = await tool('db_query', { sql }, readToken);
+  t = await tool('db_query', { sql }, fullToken);
   check(`db_query refuses: ${sql.slice(0, 44)}`, t.isError === true, JSON.stringify(t));
 }
 
@@ -194,9 +207,9 @@ await tool('db_execute', { sql: `DROP TABLE ${prefix}aib`, allow_destructive: tr
 t = await tool('php_execute', { code: 'echo "out"; return get_bloginfo("name");' });
 check('php_execute return and output', t.data?.output === 'out' && !!t.data.return, JSON.stringify(t));
 t = await tool('php_execute', { code: 'throw new Exception("boom");' });
-check('php_execute catches exceptions', t.data?.success === false && t.data.exception.message === 'boom', JSON.stringify(t));
+check('php_execute catches exceptions', t.isError === true && t.data?.success === false && t.data.exception.message === 'boom', JSON.stringify(t));
 t = await tool('php_execute', { code: 'this is not php' });
-check('php_execute catches parse errors', t.data?.success === false, JSON.stringify(t));
+check('php_execute catches parse errors', t.isError === true && t.data?.success === false, JSON.stringify(t));
 t = await tool('php_execute', { code: 'echo $undefined_variable; return 1;' });
 check('php_execute reports warnings', t.data?.errors?.length === 1, JSON.stringify(t));
 
@@ -394,10 +407,15 @@ t = await tool('php_execute', { code: `AI_Bridge_Updater::set_auto_update(true);
 check('auto-update setting round trip', t.data?.return?.[0] === true && t.data.return[1] === false, JSON.stringify(t));
 
 // Audit log
-t = await tool('db_query', { sql: `SELECT tool, status FROM ${prefix}ai_bridge_log WHERE tool = 'php_execute' ORDER BY id DESC LIMIT 1` }, readToken);
+t = await tool('db_query', { sql: `SELECT tool, status FROM ${prefix}ai_bridge_log WHERE tool = 'php_execute' ORDER BY id DESC LIMIT 1` }, fullToken);
 check('audit log records calls', t.data?.rows?.[0]?.status === 'ok', JSON.stringify(t));
-t = await tool('db_query', { sql: `SELECT COUNT(*) c FROM ${prefix}ai_bridge_log WHERE status = 'running'` }, readToken);
+t = await tool('db_query', { sql: `SELECT COUNT(*) c FROM ${prefix}ai_bridge_log WHERE status = 'running'` }, fullToken);
 check('no call left in "running"', t.data?.rows?.[0]?.c === '1' || t.data?.rows?.[0]?.c === '0', JSON.stringify(t));
+
+// Security regression: redirect validation and nested audit redaction.
+t = await tool('php_execute', {code: `$m=new ReflectionMethod('AI_Bridge_Logger','summarize'); $v=$m->invoke(null,['code'=>'secret','sql'=>'secret','headers'=>['Authorization'=>'secret']]); return [$v, AI_Bridge_OAuth::redirect_uri_is_valid('https://user:pass@example.com/cb'), AI_Bridge_OAuth::redirect_uri_is_valid('http://localhost:1455/callback')];`});
+check('audit redacts payloads and headers', t.data?.return?.[0]?.code === '[redacted]' && t.data?.return?.[0]?.sql === '[redacted]' && t.data?.return?.[0]?.headers?.Authorization === '[redacted]');
+check('OAuth rejects credentials and allows loopback', t.data?.return?.[1] === false && t.data?.return?.[2] === true);
 
 console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
 process.exit(failures ? 1 : 0);

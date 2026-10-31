@@ -59,11 +59,11 @@
     { id: 'claude-ai', label: 'Claude.ai', web: browserOnly('In Claude.ai open Settings → Connectors → Add custom connector, paste the server URL below, then sign in and approve access.') },
     { id: 'chatgpt', label: 'ChatGPT.com', web: browserOnly('In ChatGPT open the Connectors settings (developer mode may need to be on), create a connector, paste the server URL below, then sign in and approve access.') },
     { id: 'grok', label: 'Grok.com', web: browserOnly(connectorSteps) },
-    { id: 'codex', label: 'Codex CLI', config: function (h) {
+    { id: 'codex', label: 'Codex Desktop / CLI', config: function (h) {
       if (!h) {
-        return { where: 'Run in a terminal:', text: 'codex mcp add ' + name + ' --url "' + url + '"\ncodex mcp login ' + name };
+        return { where: 'Run in a terminal. Approve access in WordPress, then start a new Codex chat (Desktop and CLI share ~/.codex/config.toml):', text: 'codex mcp add ' + name + ' --url "' + url + '"\ncodex mcp login ' + name };
       }
-      return { where: 'Add to ~/.codex/config.toml', text: '[mcp_servers.' + name + ']\ncommand = "npx"\nargs = ' + JSON.stringify(['-y', 'mcp-remote', url, '--header', 'Authorization:${AIB_AUTH}']) + '\n\n[mcp_servers.' + name + '.env]\nAIB_AUTH = ' + JSON.stringify(h) };
+      return { where: 'Add to ~/.codex/config.toml (Windows: %USERPROFILE%/.codex/config.toml), then start a new Codex chat. Keep this secret out of Git.', text: '[mcp_servers.' + name + ']\nurl = ' + JSON.stringify(url) + '\nhttp_headers = { Authorization = ' + JSON.stringify(h) + ' }' };
     } },
     { id: 'gemini', label: 'Gemini CLI', config: mcpJson('~/.gemini/settings.json', direct('httpUrl')) },
     { id: 'antigravity', label: 'Antigravity', config: mcpJson('~/.gemini/config/mcp_config.json', direct('serverUrl')) },

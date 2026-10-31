@@ -137,9 +137,12 @@ class AI_Bridge_Server
             return self::result($id, self::tool_failure($outcome->get_error_message()));
         }
 
-        AI_Bridge_Logger::finish($log_id, 'ok', '', $duration);
+        $failed = ($name === 'php_execute' && is_array($outcome) && ($outcome['success'] ?? true) === false)
+            || ($name === 'wp_cli' && is_array($outcome) && (!empty($outcome['timed_out']) || ($outcome['exit_code'] ?? -1) !== 0));
+        $failure_message = $failed ? (string) ($outcome['exception']['message'] ?? ($outcome['timed_out'] ?? false ? 'WP-CLI timed out.' : ($outcome['stderr'] ?? 'Execution failed.'))) : '';
+        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', $failure_message, $duration);
         $text = wp_json_encode($outcome, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);
-        return self::result($id, ['content' => [['type' => 'text', 'text' => (string) $text]], 'isError' => false]);
+        return self::result($id, ['content' => [['type' => 'text', 'text' => (string) $text]], 'isError' => $failed]);
     }
 
     private static function tool_failure($message)

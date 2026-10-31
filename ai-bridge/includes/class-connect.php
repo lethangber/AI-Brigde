@@ -83,11 +83,11 @@ class AI_Bridge_Connect
                     <tr>
                         <th><label for="aib-scope"><?php esc_html_e('Access', 'ai-bridge'); ?></label></th>
                         <td><select id="aib-scope" name="scope">
-                            <option value="read"><?php esc_html_e('Read: inspect the site, read-only SQL', 'ai-bridge'); ?></option>
+                            <option value="read"><?php esc_html_e('Read: inspect site content and non-secret files', 'ai-bridge'); ?></option>
                             <option value="content"><?php esc_html_e('Content: read, plus posts, pages and media', 'ai-bridge'); ?></option>
                             <option value="full"><?php esc_html_e('Full: everything, including files, SQL writes and PHP', 'ai-bridge'); ?></option>
                         </select>
-                        <p class="description"><?php esc_html_e('Read and Content can still see database rows through SQL, such as password hashes and API keys stored in options.', 'ai-bridge'); ?></p></td>
+                        <p class="description"><?php esc_html_e('SQL queries require Full access because database rows can contain password hashes and API keys. Read and Content can still see private posts and their metadata.', 'ai-bridge'); ?></p></td>
                     </tr>
                     <tr>
                         <th><label for="aib-days"><?php esc_html_e('Expires after (days)', 'ai-bridge'); ?></label></th>

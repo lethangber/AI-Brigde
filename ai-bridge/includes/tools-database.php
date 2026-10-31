@@ -14,7 +14,7 @@ function ai_bridge_register_database_tools()
         'table' => ['type' => 'string'],
     ], ['table'], 'ai_bridge_db_describe');
 
-    AI_Bridge_Tools::add('db_query', 'read', 'Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN) inside a read-only transaction. Use the table prefix from site_info.', [
+    AI_Bridge_Tools::add('db_query', 'full', 'Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN) inside a read-only transaction. Use the table prefix from site_info.', [
         'sql' => ['type' => 'string', 'minLength' => 1],
         'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 5000, 'description' => 'Most rows to return. Default 200.'],
     ], ['sql'], 'ai_bridge_db_query');
@@ -149,6 +149,10 @@ function ai_bridge_db_query($args)
     $suppress = $wpdb->suppress_errors(true);
     // The keyword checks are a first filter; this makes the server itself refuse any write they miss.
     $in_transaction = $wpdb->query('START TRANSACTION READ ONLY') !== false;
+    if (!$in_transaction) {
+        $wpdb->suppress_errors($suppress);
+        return new WP_Error('sql_transaction_failed', 'Cannot start a read-only transaction; query was not executed.');
+    }
     $rows = $wpdb->get_results($sql, ARRAY_A);
     $error = $wpdb->last_error;
     if ($in_transaction) {

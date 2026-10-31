@@ -94,7 +94,7 @@ class AI_Bridge_Logger
     private static function summarize(array $arguments)
     {
         foreach ($arguments as $key => $value) {
-            if (is_string($key) && preg_match('/pass|secret|token|api_?key/i', $key)) {
+            if (is_string($key) && preg_match('/pass|secret|token|api_?key|authorization|cookie|^code$|^content$|^sql$/i', $key)) {
                 $arguments[$key] = '[redacted]';
             } elseif (is_array($value)) {
                 $arguments[$key] = self::summarize($value);
