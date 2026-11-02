@@ -80,6 +80,10 @@ class AI_Bridge_Paths
         if ($config !== false && self::same($path, wp_normalize_path($config))) {
             return true;
         }
+        // With WordPress in a subfolder, the rewrite rules sit in the home folder above it.
+        if (self::same($path, AI_Bridge_Htaccess::default_path())) {
+            return true;
+        }
 
         $roots = apply_filters('ai_bridge_allowed_roots', [ABSPATH, WP_CONTENT_DIR]);
         foreach ($roots as $root) {

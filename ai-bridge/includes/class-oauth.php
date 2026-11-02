@@ -267,7 +267,12 @@ class AI_Bridge_OAuth
         }
 
         if (!is_user_logged_in()) {
-            $here = set_url_scheme('http://' . wp_unslash($_SERVER['HTTP_HOST']) . wp_unslash($_SERVER['REQUEST_URI']));
+            // Rebuild from the configured site URL, preserving the OAuth request across login.
+            $args = [];
+            foreach (['client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'resource', 'scope'] as $key) {
+                $args[$key] = $param($key);
+            }
+            $here = add_query_arg($args, self::authorize_url());
             wp_safe_redirect(wp_login_url($here));
             exit;
         }
@@ -413,7 +418,7 @@ code{word-break:break-all}
 
         $verifier = (string) $request->get_param('code_verifier');
         $computed = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
-        if ($verifier === '' || !hash_equals($stored['challenge'], $computed)) {
+        if (!preg_match('/^[A-Za-z0-9._~\-]{43,128}$/', $verifier) || !hash_equals($stored['challenge'], $computed)) {
             return self::token_error('invalid_grant', 'PKCE verification failed.');
         }
 
@@ -450,6 +455,10 @@ code{word-break:break-all}
 
     private static function exchange_refresh(WP_REST_Request $request)
     {
+        $resource = $request->get_param('resource');
+        if ($resource !== null && (!is_string($resource) || ($resource !== '' && !self::is_this_resource($resource)))) {
+            return self::token_error('invalid_target', 'Unknown resource.');
+        }
         $hash = AI_Bridge_Auth::hash((string) $request->get_param('refresh_token'));
         $client_id = (string) $request->get_param('client_id');
         $rows = AI_Bridge_Auth::all();

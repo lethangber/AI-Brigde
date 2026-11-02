@@ -6,6 +6,9 @@
   var url = data.url;
   var state = { tool: data.tool, method: data.method };
   var secret = data.secret;
+  // Keep the one-time credential in this closure only.
+  delete data.secret;
+  if (!['oauth', 'token', 'app-password'].includes(state.method)) state.method = 'oauth';
 
   function json(value) {
     return JSON.stringify(value, null, 2);
@@ -117,11 +120,10 @@
 
   function render() {
     var tool = currentTool();
+    state.tool = tool.id;
     if (tool.web) state.method = 'oauth';
 
-    document.querySelectorAll('#aib-tools .aib-pill').forEach(function (pill) {
-      pill.setAttribute('aria-pressed', String(pill.dataset.tool === tool.id));
-    });
+    $('aib-tools').value = tool.id;
     document.querySelectorAll('.aib-method').forEach(function (button) {
       button.setAttribute('aria-pressed', String(button.dataset.method === state.method));
       button.hidden = !!tool.web && button.dataset.method !== 'oauth';
@@ -132,6 +134,16 @@
     if (labelInput && !labelInput.dataset.touched) labelInput.value = tool.label;
 
     var hasSecret = secret && secret.method === state.method;
+    show($('aib-test-box'), !!hasSecret);
+    $('aib-test-result').textContent = '';
+    var blocked = data.enabled === false || data.secure === false;
+    $('aib-status').dataset.state = blocked ? 'error' : '';
+    $('aib-status').textContent = data.enabled === false
+      ? 'The server is off. Turn it on in Status above before connecting.'
+      : data.secure === false ? 'HTTPS is required. Enable HTTPS before connecting.'
+      : hasSecret ? 'Your credential is ready. Test it, then copy the configuration into your app.'
+      : state.method === 'oauth' ? 'Follow the instructions below. Your app will open WordPress so you can sign in and approve access.'
+      : 'Create a credential below. Then we will show your app’s configuration.';
     show($('aib-form-token'), state.method === 'token' && !hasSecret);
     show($('aib-form-app-password'), state.method === 'app-password' && !hasSecret);
     show($('aib-once'), !!hasSecret);
@@ -140,6 +152,9 @@
     show($('aib-prompt-box'), ready && !tool.web);
     show($('aib-manual-box'), ready);
     $('aib-intro').textContent = '';
+    // Hidden output must not retain credentials from another connection method.
+    ['aib-prompt', 'aib-snippet', 'aib-where'].forEach(function (id) { $(id).textContent = ''; });
+    show($('aib-prompt-warning'), false);
     if (!ready) return;
 
     var header = hasSecret ? secret.header : '';
@@ -160,13 +175,49 @@
 
   var toolsBox = $('aib-tools');
   TOOLS.forEach(function (tool) {
-    var pill = document.createElement('button');
-    pill.type = 'button';
-    pill.className = 'aib-pill';
-    pill.dataset.tool = tool.id;
+    var pill = document.createElement('option');
+    pill.value = tool.id;
     pill.textContent = tool.label;
-    pill.addEventListener('click', function () { state.tool = tool.id; render(); });
     toolsBox.appendChild(pill);
+  });
+  toolsBox.addEventListener('change', function () { state.tool = toolsBox.value; render(); });
+
+  var testing = false;
+  $('aib-test').addEventListener('click', async function () {
+    if (testing || !secret || secret.method !== state.method) return;
+    testing = true;
+    var button = $('aib-test');
+    var result = $('aib-test-result');
+    var method = state.method;
+    button.disabled = true;
+    result.textContent = 'Checking…';
+    var controller = new AbortController();
+    var timeout = setTimeout(function () { controller.abort(); }, 15000);
+    try {
+      var response = await fetch(url, {
+        method: 'POST', credentials: 'omit', cache: 'no-store', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json', Authorization: secret.header },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 'connection-test', method: 'ping' }),
+      });
+      var body = await response.json();
+      if (state.method !== method) return;
+      if (response.ok && body.jsonrpc === '2.0' && body.id === 'connection-test' && body.result && !body.error) {
+        result.textContent = 'Connected. The server accepted your credential.';
+      } else {
+        result.textContent = 'Connection refused (HTTP ' + response.status + '). ' +
+          (response.status === 401 ? 'The credential may be invalid, expired, or the host may be stripping the Authorization header.' :
+            response.status === 403 ? 'Check HTTPS, account permissions and security plugins.' :
+              response.status === 503 ? 'Turn on the AI Bridge server.' : 'Check the endpoint and server logs.');
+      }
+    } catch (error) {
+      if (state.method === method) result.textContent = error.name === 'AbortError'
+        ? 'The server took too long. Check hosting and firewall settings.'
+        : 'Could not read the server response. Check the endpoint, firewall and server logs.';
+    } finally {
+      clearTimeout(timeout);
+      testing = false;
+      button.disabled = false;
+    }
   });
 
   document.querySelectorAll('.aib-method').forEach(function (button) {
@@ -176,9 +227,21 @@
   document.querySelectorAll('[data-copy]').forEach(function (button) {
     button.addEventListener('click', function () {
       var original = button.textContent;
-      navigator.clipboard.writeText($(button.dataset.copy).textContent).then(function () {
+      var target = $(button.dataset.copy);
+      var copy = navigator.clipboard && window.isSecureContext
+        ? navigator.clipboard.writeText(target.textContent)
+        : Promise.reject(new Error('Clipboard unavailable'));
+      copy.then(function () {
         button.textContent = 'Copied';
         setTimeout(function () { button.textContent = original; }, 1500);
+      }).catch(function () {
+        var selection = window.getSelection();
+        var range = document.createRange();
+        range.selectNodeContents(target);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        button.textContent = 'Text selected — press Ctrl+C / Cmd+C';
+        setTimeout(function () { button.textContent = original; }, 4000);
       });
     });
   });

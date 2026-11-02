@@ -62,6 +62,19 @@ function ai_bridge_register_file_tools()
     AI_Bridge_Tools::add('backup_restore', 'full', 'Put a backed up file back in place. The version it replaces is backed up too.', [
         'id' => ['type' => 'string'],
     ], ['id'], 'ai_bridge_backup_restore', true);
+
+    $htaccess_path = ['type' => 'string', 'description' => 'A .htaccess file. Defaults to the one in the site home folder.'];
+
+    AI_Bridge_Tools::add('htaccess_read', 'read', 'Read a .htaccess file, its marked blocks, and whether this server uses it.', [
+        'path' => $htaccess_path,
+    ], [], 'ai_bridge_htaccess_read');
+
+    AI_Bridge_Tools::add('htaccess_write', 'full', 'Change a .htaccess file: pass content to replace the whole file, or block and rules to manage one marked block (empty rules remove it). Backs up first, then puts the old file back if the home page or the MCP route stops working. file_write and file_edit apply the same check to .htaccess.', [
+        'path' => $htaccess_path,
+        'content' => ['type' => 'string', 'description' => 'The whole new file.'],
+        'block' => ['type' => 'string', 'description' => 'Block name, written as # BEGIN name and # END name. New blocks go above the WordPress block. The WordPress block itself is refused.'],
+        'rules' => ['type' => 'string', 'description' => 'The rules inside the block.'],
+    ], [], 'ai_bridge_htaccess_write', true);
 }
 
 /**
@@ -274,6 +287,10 @@ function ai_bridge_file_write($args)
         }
     }
 
+    if (AI_Bridge_Htaccess::is_htaccess($path)) {
+        return AI_Bridge_Htaccess::apply($path, $content);
+    }
+
     $backup = AI_Bridge_Backup::save($path);
     if (is_wp_error($backup)) {
         return $backup;
@@ -308,6 +325,11 @@ function ai_bridge_file_edit($args)
     $syntax_error = ai_bridge_php_syntax_error($path, $updated);
     if ($syntax_error) {
         return new WP_Error('php_syntax_error', $syntax_error . ' The file was not changed.');
+    }
+
+    if (AI_Bridge_Htaccess::is_htaccess($path)) {
+        $applied = AI_Bridge_Htaccess::apply($path, $updated);
+        return is_wp_error($applied) ? $applied : ['replacements' => $count] + $applied;
     }
 
     $backup = AI_Bridge_Backup::save($path);
@@ -402,4 +424,76 @@ function ai_bridge_backup_list($args)
 function ai_bridge_backup_restore($args)
 {
     return AI_Bridge_Backup::restore((string) $args['id']);
+}
+
+/**
+ * @return string|WP_Error
+ */
+function ai_bridge_htaccess_path($args)
+{
+    $raw = (string) ($args['path'] ?? '');
+    $path = AI_Bridge_Paths::resolve($raw !== '' ? $raw : AI_Bridge_Htaccess::default_path());
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!AI_Bridge_Htaccess::is_htaccess($path)) {
+        return new WP_Error('not_htaccess', 'This path is not a .htaccess file: ' . $path);
+    }
+    if (is_dir($path)) {
+        return new WP_Error('is_directory', 'This path is a directory: ' . $path);
+    }
+    return $path;
+}
+
+function ai_bridge_htaccess_read($args)
+{
+    $path = ai_bridge_htaccess_path($args);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+
+    $exists = is_file($path);
+    $content = $exists ? file_get_contents($path) : '';
+    if ($content === false) {
+        return new WP_Error('read_failed', 'Could not read: ' . $path);
+    }
+    return [
+        'path' => $path,
+        'exists' => $exists,
+        'writable' => $exists ? is_writable($path) : is_writable(dirname($path)),
+        'server_reads_it' => AI_Bridge_Htaccess::server_reads_it(),
+        'blocks' => AI_Bridge_Htaccess::block_names($content),
+        'content' => $content,
+    ];
+}
+
+function ai_bridge_htaccess_write($args)
+{
+    if (isset($args['content']) === isset($args['block'])) {
+        return new WP_Error('invalid_arguments', 'Pass either content, or block and rules.');
+    }
+    $path = ai_bridge_htaccess_path($args);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (isset($args['content'])) {
+        return AI_Bridge_Htaccess::apply($path, (string) $args['content']);
+    }
+    if (!isset($args['rules'])) {
+        return new WP_Error('invalid_arguments', 'block needs rules. Empty rules remove the block.');
+    }
+
+    $current = is_file($path) ? file_get_contents($path) : '';
+    if ($current === false) {
+        return new WP_Error('read_failed', 'Could not read: ' . $path);
+    }
+    $updated = AI_Bridge_Htaccess::splice_block($current, (string) $args['block'], (string) $args['rules']);
+    if (is_wp_error($updated)) {
+        return $updated;
+    }
+    if ($updated === $current) {
+        return ['path' => $path, 'changed' => false];
+    }
+    $applied = AI_Bridge_Htaccess::apply($path, $updated);
+    return is_wp_error($applied) ? $applied : ['changed' => true] + $applied;
 }

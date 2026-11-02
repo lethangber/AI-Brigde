@@ -136,6 +136,35 @@ check('file_move', !t.isError, JSON.stringify(t));
 t = await tool('file_delete', { path: 'wp-content/aib-test', recursive: true });
 check('file_delete recursive', t.data?.type === 'dir', JSON.stringify(t));
 
+// .htaccess
+t = await tool('htaccess_read', {}, readToken);
+const htaccess = t.data?.content;
+check('htaccess_read finds the WordPress block', t.data?.blocks?.includes('WordPress') && t.data.server_reads_it === true, JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: 'Header set X-Aib-E2E yes' }, readToken);
+check('read cannot call htaccess_write', t.isError === true, JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: 'Options -Indexes' });
+check('htaccess_write adds a tested block', t.data?.changed === true && t.data.verified === true && !!t.data.backup_id, JSON.stringify(t));
+t = await tool('htaccess_read', {});
+check('new block sits above WordPress', t.data?.blocks?.join() === 'E2E,WordPress', JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: 'NotARealDirective yes' });
+check('a directive Apache rejects is undone', t.isError === true && /put back/.test(t.data), JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: 'Require all denied' });
+check('rules that block the site are undone', t.isError === true && /put back/.test(t.data), JSON.stringify(t));
+t = await tool('file_edit', { path: '.htaccess', old_text: 'Options -Indexes', new_text: 'NotARealDirective yes' });
+check('file_edit on .htaccess is undone too', t.isError === true && /put back/.test(t.data), JSON.stringify(t));
+t = await tool('file_write', { path: '.htaccess', content: '' });
+check('file_write dropping the rewrite rules is undone', t.isError === true && /MCP route/.test(t.data), JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: '<IfModule a>' });
+check('unclosed section refused', t.isError === true && /never closed/.test(t.data), JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'WordPress', rules: 'x' });
+check('WordPress block refused', t.isError === true, JSON.stringify(t));
+t = await tool('htaccess_write', { path: 'wp-config.php', content: 'x' });
+check('htaccess_write only takes .htaccess', t.isError === true, JSON.stringify(t));
+t = await tool('htaccess_write', { block: 'E2E', rules: '' });
+check('empty rules remove the block', t.data?.changed === true, JSON.stringify(t));
+t = await tool('htaccess_read', {});
+check('.htaccess is back as it was', t.data?.content?.trim() === htaccess?.trim(), JSON.stringify(t));
+
 // Symlink escape
 await tool('php_execute', { code: `@mkdir(WP_CONTENT_DIR . '/aib-link'); @symlink('/etc', WP_CONTENT_DIR . '/aib-link/etc'); return 1;` });
 t = await tool('file_read', { path: 'wp-content/aib-link/etc/passwd' });
@@ -302,6 +331,8 @@ const authUrl = (params) => { const u = new URL(as.authorization_endpoint); for 
 
 let res = await fetch(authUrl(authParams), { redirect: 'manual' });
 check('authorize sends a guest to login', res.status === 302 && res.headers.get('location').includes('wp-login.php'), res.status);
+const resume = new URL(new URL(res.headers.get('location')).searchParams.get('redirect_to'));
+check('login preserves the complete OAuth request on the configured site', resume.origin === new URL(site).origin && Object.entries(authParams).every(([key, value]) => resume.searchParams.get(key) === value));
 res = await fetch(authUrl({ ...authParams, redirect_uri: 'https://evil.example/cb' }), { redirect: 'manual' });
 check('authorize never redirects to an unregistered URI', res.status === 400, `${res.status} ${res.headers.get('location')}`);
 res = await fetch(authUrl({ ...authParams, code_challenge_method: 'plain' }), { redirect: 'manual' });
@@ -353,6 +384,8 @@ check('OAuth token follows the approved scope', oauthNames.includes('post_save')
 
 res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: 'someone-else' });
 check('refresh is bound to the client', res.status === 400);
+res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id, resource: 'https://other.example/mcp' });
+check('refresh refuses another resource without consuming the token', res.status === 400 && (await res.json()).error === 'invalid_target');
 res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id });
 const pair2 = await res.json();
 check('refresh issues a new pair', res.status === 200 && pair2.access_token !== pair.access_token, JSON.stringify(pair2));

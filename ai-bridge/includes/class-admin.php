@@ -86,6 +86,9 @@ class AI_Bridge_Admin
         self::guard('ai_bridge_create_app_password');
 
         $user = wp_get_current_user();
+        if (!function_exists('wp_is_application_passwords_available_for_user') || !wp_is_application_passwords_available_for_user($user)) {
+            wp_die(esc_html__('Application Passwords are disabled for this account. Choose OAuth or an access token instead.', 'ai-bridge'), 'AI Bridge', ['response' => 403]);
+        }
         $created = WP_Application_Passwords::create_new_application_password($user->ID, ['name' => 'AI Bridge ' . gmdate('Y-m-d H:i')]);
         if (is_wp_error($created)) {
             wp_die(esc_html($created->get_error_message()));

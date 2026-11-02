@@ -1,0 +1,51 @@
+<?php
+// Standalone regression checks for token exchange; integration tests remain in e2e.mjs.
+define('ABSPATH', __DIR__);
+define('HOUR_IN_SECONDS', 3600);
+define('DAY_IN_SECONDS', 86400);
+class WP_REST_Request {
+    private $params;
+    public function __construct($params) { $this->params = $params; }
+    public function get_param($key) { return $this->params[$key] ?? null; }
+}
+class WP_REST_Response {
+    public $data;
+    public $status;
+    public function __construct($data, $status = 200, $headers = []) { $this->data = $data; $this->status = $status; }
+}
+class AI_Bridge_Server { public static function url() { return 'https://example.test/wp-json/ai-bridge/v1/mcp'; } }
+function get_option($key, $default = false) { return $GLOBALS['options'][$key] ?? $default; }
+function update_option($key, $value, $autoload = false) { $GLOBALS['options'][$key] = $value; }
+function is_ssl() { return true; }
+function is_multisite() { return false; }
+function user_can($id, $cap) { return $id === 1; }
+function get_transient($key) { return $GLOBALS['transients'][$key] ?? false; }
+function delete_transient($key) { unset($GLOBALS['transients'][$key]); }
+function untrailingslashit($s) { return rtrim($s, '/'); }
+function wp_parse_url($s) { return parse_url($s); }
+require dirname(__DIR__) . '/ai-bridge/includes/class-auth.php';
+require dirname(__DIR__) . '/ai-bridge/includes/class-oauth.php';
+function check($condition, $label) {
+    if (!$condition) { fwrite(STDERR, 'FAIL: ' . $label . PHP_EOL); exit(1); }
+    echo 'PASS: ' . $label . PHP_EOL;
+}
+$GLOBALS['options'] = ['ai_bridge_enabled' => '1'];
+$row = ['client_id' => 'client', 'refresh_hash' => AI_Bridge_Auth::hash('refresh'), 'refresh_expires' => time() + 3600, 'user_id' => 1, 'scope' => 'read'];
+AI_Bridge_Auth::save(['connection' => $row]);
+$params = ['grant_type' => 'refresh_token', 'refresh_token' => 'refresh', 'client_id' => 'client'];
+foreach (['https://other.test/mcp', ['unexpected']] as $resource) {
+    $response = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params + ['resource' => $resource]));
+    check($response->status === 400 && $response->data['error'] === 'invalid_target', 'Reject incorrect/malformed refresh resource');
+    check(AI_Bridge_Auth::all()['connection'] === $row, 'Rejected request preserves refresh token');
+}
+$response = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params + ['resource' => AI_Bridge_Server::url()]));
+check($response->status === 200 && $response->data['scope'] === 'read', 'Refresh succeeds for correct resource and preserves scope');
+$again = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params));
+check($again->status === 400, 'Rotated refresh token cannot be reused');
+foreach (['short', str_repeat('a', 43), str_repeat('a', 129), str_repeat('!', 43)] as $verifier) {
+    $code = 'test-code';
+    $key = 'ai_bridge_code_' . AI_Bridge_Auth::hash($code);
+    $GLOBALS['transients'][$key] = ['client_id' => 'client', 'redirect_uri' => 'http://localhost/cb', 'challenge' => rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '='), 'user_id' => 1, 'scope' => 'read'];
+    $response = AI_Bridge_OAuth::handle_token(new WP_REST_Request(['grant_type' => 'authorization_code', 'code' => $code, 'client_id' => 'client', 'redirect_uri' => 'http://localhost/cb', 'code_verifier' => $verifier]));
+    check($response->status === (strlen($verifier) === 43 && $verifier[0] === 'a' ? 200 : 400), 'PKCE verifier syntax and length: ' . strlen($verifier) . ' characters');
+}

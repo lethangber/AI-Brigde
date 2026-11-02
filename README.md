@@ -1,6 +1,6 @@
 # AI Bridge
 
-WordPress plugin and MCP server. It lets AI agents such as Claude Code and Cursor work directly on a site: source files, database, PHP, WP-CLI, content, plugins and themes. It needs no Composer and no outside service. Requires PHP 7.4+ and WordPress 5.6+.
+WordPress plugin and MCP server. It lets AI agents such as Claude Code and Cursor work directly on a site: source files, database, PHP, WP-CLI, content, plugins and themes. It needs no Composer and no outside service. Requires PHP 7.4+ and WordPress 5.7+.
 
 ## Install
 
@@ -44,11 +44,12 @@ git push origin v1.0.1
 | `content` | `read`, plus create, edit and delete posts and pages, and upload media |
 | `full` | Everything: write any file, change the database, run PHP and WP-CLI, install plugins and themes, read secrets |
 
-`read` and `content` can still read database rows with SQL, including password hashes and API keys stored in options.
+SQL queries require `full`, because database rows can expose password hashes and API keys stored in options.
 
 ## Tools
 
 - **Files:** `file_list` `file_read` `file_search` `file_write` `file_edit` `file_move` `file_delete` `backup_list` `backup_restore`
+- **.htaccess:** `htaccess_read` `htaccess_write`
 - **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export`
 - **Code:** `php_execute` `wp_cli`
 - **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `media_sideload` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `theme_list` `theme_install` `theme_switch`
@@ -61,6 +62,7 @@ Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Br
 - Only token hashes are stored. Tokens can expire and be revoked, and they work only on the MCP route.
 - HTTPS is required, except on local sites.
 - File tools back up before changing or deleting a file (kept 14 days) and refuse PHP with a syntax error.
+- `htaccess_write`, `file_write` and `file_edit` test each `.htaccess` change by calling the home page and the MCP route, and put the old file back if either gets worse.
 - Destructive SQL needs an explicit flag. Every call is logged (kept 30 days).
 
 These limit mistakes. They do not contain a `full` token, which can undo any of them.
@@ -69,7 +71,32 @@ These limit mistakes. They do not contain a `full` token, which can undo any of 
 
 - **A fatal error can lock you out.** PHP that passes the syntax check can still crash every request, including MCP. Recover by FTP or the hosting file manager: rename the broken plugin or restore the copy from `wp-content/ai-bridge-backups-*/`.
 - `file_delete` with `recursive=true` and SQL writes are not backed up automatically.
+- The `.htaccess` test covers only the home page and the MCP route, so a rule that breaks another URL stays in place. If the site cannot call itself, the change is kept and the result says `verified: false`. Visitors can see a bad rule for the few seconds the test takes. `file_move`, `file_delete` and `backup_restore` do not run the test.
+- `.htaccess` has no effect on nginx. The tools still write the file and return a warning.
 - `wp_cli` needs WP-CLI on the server and `proc_open` enabled.
+- Tokens and OAuth clients use shared WordPress options. Concurrent credential creation, refresh or revocation can overwrite another request's update; transactional per-credential storage is a future improvement.
+- Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
+- Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.2.0
+
+- `.htaccess` tools: read a file and its blocks, replace it, or manage one marked block, with an automatic test and rollback. The home folder's `.htaccess` is reachable when WordPress sits in a subfolder.
+- Redesigned connection wizard: application selector, three setup steps, recommended browser sign-in and actionable server status.
+- Test newly created token/Application Password credentials before copying configuration. The test uses MCP ping, times out after 15 seconds and does not modify site content. It verifies the browser-to-server path; the AI app may have different network access.
+- Clipboard failures select the text for manual copying. Switching methods clears old configuration output; credentials are removed from the global wizard data after initialization.
+- OAuth login resumes on the configured site URL with request parameters preserved. Validate PKCE verifier syntax and reject a different resource during refresh without consuming the credential.
+- Respect per-user Application Password restrictions before creating credentials.
+- Correct minimum WordPress version to 5.7, when the Application Password introspection function used by authentication was introduced.
+
+Standalone regression checks (PHP 7.4+, Node and Playwright with Microsoft Edge installed):
+
+```sh
+php tests/oauth-unit.php
+php tests/htaccess-unit.php
+node tests/connect-ui.mjs
+```
+
+Set `PHP_BINARY` and `PLAYWRIGHT_MODULE` if these are outside PATH/local dependencies. Full WordPress integration still uses `sh tests/run.sh` and requires a running Docker engine.
 
 ## Test
 
