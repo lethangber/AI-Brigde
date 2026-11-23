@@ -17,7 +17,7 @@ function ai_bridge_register_database_tools()
     AI_Bridge_Tools::add('db_query', 'full', 'Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN) inside a read-only transaction. Use the table prefix from site_info.', [
         'sql' => ['type' => 'string', 'minLength' => 1],
         'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 5000, 'description' => 'Most rows to return. Default 200.'],
-    ], ['sql'], 'ai_bridge_db_query');
+    ], ['sql'], 'ai_bridge_db_query', false, true);
 
     AI_Bridge_Tools::add('db_execute', 'full', 'Run one SQL statement that changes data or schema. Not backed up: call db_export first. DROP, TRUNCATE, and DELETE or UPDATE without WHERE need allow_destructive=true.', [
         'sql' => ['type' => 'string', 'minLength' => 1],

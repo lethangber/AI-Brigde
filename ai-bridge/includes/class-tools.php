@@ -21,10 +21,12 @@ class AI_Bridge_Tools
      * @param array    $required    Required argument names.
      * @param callable $callback    Receives the arguments; returns data or a WP_Error.
      * @param bool     $destructive Whether the tool can destroy data.
+     * @param bool     $read_only   Whether it changes nothing. Defaults to true for read-scope tools only.
      */
-    public static function add($name, $scope, $description, array $properties, array $required, callable $callback, $destructive = false)
+    public static function add($name, $scope, $description, array $properties, array $required, callable $callback, $destructive = false, $read_only = null)
     {
-        self::$tools[$name] = compact('name', 'scope', 'description', 'properties', 'required', 'callback', 'destructive');
+        $read_only = $read_only === null ? $scope === 'read' : (bool) $read_only;
+        self::$tools[$name] = compact('name', 'scope', 'description', 'properties', 'required', 'callback', 'destructive', 'read_only');
     }
 
     public static function all()
@@ -69,7 +71,7 @@ class AI_Bridge_Tools
                 'description' => $tool['description'],
                 'inputSchema' => $schema,
                 'annotations' => [
-                    'readOnlyHint' => $tool['scope'] === 'read',
+                    'readOnlyHint' => $tool['read_only'],
                     'destructiveHint' => (bool) $tool['destructive'],
                 ],
             ];

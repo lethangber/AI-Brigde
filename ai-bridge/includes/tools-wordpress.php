@@ -58,7 +58,7 @@ function ai_bridge_register_wordpress_tools()
 
     AI_Bridge_Tools::add('option_get', 'full', 'Read a WordPress option. Options can hold API keys, so this needs the full scope.', [
         'name' => ['type' => 'string', 'minLength' => 1],
-    ], ['name'], 'ai_bridge_option_get');
+    ], ['name'], 'ai_bridge_option_get', false, true);
 
     AI_Bridge_Tools::add('option_set', 'full', 'Create or update a WordPress option.', [
         'name' => ['type' => 'string', 'minLength' => 1],
@@ -115,8 +115,68 @@ function ai_bridge_site_info()
         'theme' => ['name' => $theme->get('Name'), 'stylesheet' => $theme->get_stylesheet(), 'template' => $theme->get_template(), 'version' => $theme->get('Version')],
         'active_plugins' => get_option('active_plugins', []),
         'post_types' => array_values(get_post_types(['show_ui' => true])),
+        'server' => ['software' => (string) ($_SERVER['SERVER_SOFTWARE'] ?? ''), 'reads_htaccess' => AI_Bridge_Htaccess::server_reads_it()],
+        'integrations' => ai_bridge_integrations(),
+        'abilities' => function_exists('wp_get_abilities') ? count(wp_get_abilities()) : null,
         'connection' => ['label' => $context['label'], 'scope' => $context['scope']],
     ];
+}
+
+/**
+ * The plugins that own SEO, page building, shop, cache and translations, so an agent edits settings
+ * where they live instead of guessing. Detected by the version constant each plugin defines.
+ */
+function ai_bridge_integrations()
+{
+    $known = [
+        'seo' => [
+            'RANK_MATH_VERSION' => ['Rank Math', ['title' => 'rank_math_title', 'description' => 'rank_math_description', 'focus_keyword' => 'rank_math_focus_keyword', 'robots' => 'rank_math_robots', 'canonical' => 'rank_math_canonical_url']],
+            'WPSEO_VERSION' => ['Yoast SEO', ['title' => '_yoast_wpseo_title', 'description' => '_yoast_wpseo_metadesc', 'focus_keyword' => '_yoast_wpseo_focuskw', 'canonical' => '_yoast_wpseo_canonical']],
+            'SEOPRESS_VERSION' => ['SEOPress', ['title' => '_seopress_titles_title', 'description' => '_seopress_titles_desc', 'focus_keyword' => '_seopress_analysis_target_kw', 'canonical' => '_seopress_robots_canonical']],
+            'AIOSEO_VERSION' => ['All in One SEO', null],
+            'THE_SEO_FRAMEWORK_VERSION' => ['The SEO Framework', ['title' => '_genesis_title', 'description' => '_genesis_description', 'canonical' => '_genesis_canonical_uri']],
+        ],
+        'builder' => [
+            'ELEMENTOR_VERSION' => ['Elementor', null],
+            'ELEMENTOR_PRO_VERSION' => ['Elementor Pro', null],
+            'ET_BUILDER_VERSION' => ['Divi', null],
+            'BRICKS_VERSION' => ['Bricks', null],
+            'FL_BUILDER_VERSION' => ['Beaver Builder', null],
+            'WPB_VC_VERSION' => ['WPBakery', null],
+        ],
+        'shop' => [
+            'WC_VERSION' => ['WooCommerce', null],
+        ],
+        'cache' => [
+            'WP_ROCKET_VERSION' => ['WP Rocket', null],
+            'LSCWP_V' => ['LiteSpeed Cache', null],
+            'W3TC_VERSION' => ['W3 Total Cache', null],
+            'WPCACHEHOME' => ['WP Super Cache', null],
+            'FLYING_PRESS_VERSION' => ['FlyingPress', null],
+            'AUTOPTIMIZE_PLUGIN_VERSION' => ['Autoptimize', null],
+        ],
+        'translation' => [
+            'ICL_SITEPRESS_VERSION' => ['WPML', null],
+            'POLYLANG_VERSION' => ['Polylang', null],
+            'TRP_PLUGIN_VERSION' => ['TranslatePress', null],
+        ],
+    ];
+
+    $found = [];
+    foreach ($known as $kind => $plugins) {
+        foreach ($plugins as $constant => [$name, $meta_keys]) {
+            if (!defined($constant)) {
+                continue;
+            }
+            $row = ['name' => $name, 'version' => (string) constant($constant)];
+            if ($kind === 'seo') {
+                // All in One SEO keeps its fields in its own table, so post meta would be ignored.
+                $row['post_meta'] = $meta_keys;
+            }
+            $found[$kind][] = $row;
+        }
+    }
+    return $found;
 }
 
 function ai_bridge_post_summary(WP_Post $post)

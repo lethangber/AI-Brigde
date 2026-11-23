@@ -31,7 +31,7 @@ class AI_Bridge_Connect
 
     public static function render()
     {
-        $tool = isset($_GET['tool']) ? sanitize_key(wp_unslash($_GET['tool'])) : 'claude-code';
+        $tool = isset($_GET['tool']) ? sanitize_key(wp_unslash($_GET['tool'])) : 'any';
         $method = isset($_GET['method']) ? sanitize_key(wp_unslash($_GET['method'])) : 'oauth';
         $data = [
             'url' => AI_Bridge_Server::url(),
@@ -39,6 +39,7 @@ class AI_Bridge_Connect
             'tool' => $tool,
             'method' => $method,
             'secret' => self::take_secret(),
+            'skillUrl' => plugins_url('skill/SKILL.md', AI_BRIDGE_DIR . 'ai-bridge.php'),
             'enabled' => AI_Bridge_Auth::is_enabled(),
             'secure' => AI_Bridge_Auth::transport_is_secure(),
             'publicHttps' => is_ssl() && !preg_match('/(^localhost$|\.(localhost|test|local)$|^127\.)/', (string) wp_parse_url(home_url(), PHP_URL_HOST)),
@@ -47,38 +48,14 @@ class AI_Bridge_Connect
         $app_passwords_ok = function_exists('wp_is_application_passwords_available_for_user') && wp_is_application_passwords_available_for_user(wp_get_current_user());
         ?>
         <div class="aib-connect">
-        <style>
-            .aib-connect{max-width:1000px;margin:24px 0;color:#1d2327}
-            .aib-connect .aib-section{margin:0;border-radius:0;border-bottom:0;padding:20px 24px}
-            .aib-connect .aib-section:first-of-type{border-radius:8px 8px 0 0}
-            .aib-connect .aib-section:last-of-type{border-bottom:1px solid #c3c4c7;border-radius:0 0 8px 8px}
-            .aib-connect h2{margin:0 0 12px;font-size:18px}
-            .aib-connect p{max-width:72ch}
-            .aib-connect select#aib-tools{display:block;width:100%;max-width:440px;min-height:40px;font-size:14px}
-            .aib-connect button:focus-visible{outline:2px solid #2271b1;outline-offset:3px}
-            .aib-connect .aib-method:hover{border-color:#2271b1;background:#f6f7f7}
-            .aib-connect .aib-method[aria-pressed=true]{background:#f0f6fc}
-            .aib-connect .aib-method span{display:block;color:#50575e;line-height:1.6}
-            .aib-feedback{padding:12px 16px;background:#f6f7f7;border-left:4px solid #2271b1}
-            .aib-feedback[data-state=error]{border-color:#d63638}
-            .aib-feedback[data-state=success]{border-color:#008a20}
-            @media(max-width:600px){.aib-connect .aib-section{padding:16px}.aib-connect .form-table input.regular-text{width:100%}}
-            .aib-methods{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:12px 0}
-            .aib-method{border:1px solid #c3c4c7;background:#fff;border-radius:6px;padding:12px;text-align:left;cursor:pointer}
-            .aib-method[aria-pressed=true]{border-color:#2271b1;box-shadow:0 0 0 1px #2271b1}
-            .aib-method[hidden]{display:none}
-            .aib-method strong{display:block;margin-bottom:4px}
-            .aib-code{background:#f6f7f7;border:1px solid #dcdcde;border-radius:4px;padding:12px;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow:auto;font:13px/1.5 Consolas,Monaco,monospace;margin:8px 0}
-            .aib-section{background:#fff;border:1px solid #c3c4c7;border-radius:6px;padding:4px 16px 16px;margin:16px 0;max-width:1100px}
-        </style>
-        <div class="aib-section">
-            <h2><?php esc_html_e('1. Choose your AI tool', 'ai-bridge'); ?></h2>
-            <p><?php esc_html_e('Choose the app you want to connect. We will show the instructions for that app.', 'ai-bridge'); ?></p>
+        <div class="aib-card">
+            <h2><span class="aib-step">1</span><?php esc_html_e('Choose your AI app', 'ai-bridge'); ?></h2>
+            <p><?php esc_html_e('Keep "Any AI app" to get one prompt that works in every app, or pick an app for its exact configuration.', 'ai-bridge'); ?></p>
             <label class="screen-reader-text" for="aib-tools"><?php esc_html_e('AI application', 'ai-bridge'); ?></label>
             <select id="aib-tools"></select>
         </div>
-        <div class="aib-section">
-            <h2><?php esc_html_e('2. Choose how to connect', 'ai-bridge'); ?></h2>
+        <div class="aib-card">
+            <h2><span class="aib-step">2</span><?php esc_html_e('Choose how to sign in', 'ai-bridge'); ?></h2>
             <p><?php esc_html_e('Recommended: OAuth opens a browser sign-in, so you do not need to copy a password. Choose an access token if your app needs manual setup.', 'ai-bridge'); ?></p>
             <div class="aib-methods">
                 <button type="button" class="aib-method" data-method="oauth"><strong><?php esc_html_e('OAuth', 'ai-bridge'); ?></strong><?php esc_html_e('Sign in through the browser. No secret to copy, and access can be revoked here.', 'ai-bridge'); ?></button>
@@ -86,8 +63,8 @@ class AI_Bridge_Connect
                 <button type="button" class="aib-method" data-method="app-password"><strong><?php esc_html_e('Application Password', 'ai-bridge'); ?></strong><?php esc_html_e('WordPress\'s built-in credential. Always has full access.', 'ai-bridge'); ?></button>
             </div>
         </div>
-        <div class="aib-section">
-            <h2><?php esc_html_e('3. Connect', 'ai-bridge'); ?></h2>
+        <div class="aib-card">
+            <h2><span class="aib-step">3</span><?php esc_html_e('Connect', 'ai-bridge'); ?></h2>
             <p id="aib-status" class="aib-feedback" role="status" aria-live="polite"></p>
 
             <form id="aib-form-token" method="post" action="<?php echo esc_url($post_url); ?>" hidden>
@@ -134,7 +111,7 @@ class AI_Bridge_Connect
                 <p id="aib-intro"></p>
                 <p id="aib-test-box" hidden><button type="button" class="button" id="aib-test"><?php esc_html_e('Test connection', 'ai-bridge'); ?></button> <span id="aib-test-result" role="status" aria-live="polite"></span></p>
                 <div id="aib-prompt-box" hidden>
-                    <h3><?php esc_html_e('Paste into your AI tool', 'ai-bridge'); ?></h3>
+                    <h3><?php esc_html_e('Paste into your AI app', 'ai-bridge'); ?></h3>
                     <p id="aib-prompt-warning" hidden><?php esc_html_e('This prompt shares the secret with your AI agent and its provider. To keep it private, use the manual configuration below.', 'ai-bridge'); ?></p>
                     <div class="aib-code" id="aib-prompt"></div>
                     <button type="button" class="button button-primary" data-copy="aib-prompt"><?php esc_html_e('Copy prompt', 'ai-bridge'); ?></button>

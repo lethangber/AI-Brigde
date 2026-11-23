@@ -18,9 +18,11 @@ if ($ai_bridge_key) {
     }
 }
 
-foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version'] as $ai_bridge_option) {
+foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities'] as $ai_bridge_option) {
     delete_option($ai_bridge_option);
 }
 
-$wpdb->query('DROP TABLE IF EXISTS ' . $wpdb->prefix . 'ai_bridge_log');
+foreach (['ai_bridge_log', 'ai_bridge_credentials', 'ai_bridge_clients'] as $ai_bridge_table) {
+    $wpdb->query('DROP TABLE IF EXISTS ' . $wpdb->prefix . $ai_bridge_table);
+}
 wp_clear_scheduled_hook('ai_bridge_daily');

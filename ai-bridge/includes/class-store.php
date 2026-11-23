@@ -1,0 +1,252 @@
+<?php
+
+if (!defined('ABSPATH')) {
+    exit;
+}
+
+/**
+ * Credentials and OAuth clients, one database row each.
+ *
+ * They used to share one option per kind, so two requests that changed different credentials at the
+ * same time could each write back a stale copy and undo the other. Every write here touches only its
+ * own row and only the columns it changes.
+ */
+class AI_Bridge_Store
+{
+    const CREDENTIAL_COLUMNS = ['id', 'kind', 'label', 'scope', 'user_id', 'client_id', 'token_hash', 'refresh_hash', 'expires', 'refresh_expires', 'created', 'last_used'];
+
+    public static function credentials_table()
+    {
+        global $wpdb;
+        return $wpdb->prefix . 'ai_bridge_credentials';
+    }
+
+    public static function clients_table()
+    {
+        global $wpdb;
+        return $wpdb->prefix . 'ai_bridge_clients';
+    }
+
+    /**
+     * @return bool Whether the tables hold everything the old options held.
+     */
+    public static function install()
+    {
+        global $wpdb;
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+        $charset = $wpdb->get_charset_collate();
+        $credentials = self::credentials_table();
+        $clients = self::clients_table();
+        dbDelta("CREATE TABLE {$credentials} (
+            id varchar(32) NOT NULL,
+            kind varchar(16) NOT NULL DEFAULT 'token',
+            label varchar(191) NOT NULL DEFAULT '',
+            scope varchar(16) NOT NULL DEFAULT 'read',
+            user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+            client_id varchar(64) NOT NULL DEFAULT '',
+            token_hash char(64) NOT NULL,
+            refresh_hash char(64) NULL,
+            expires bigint(20) unsigned NOT NULL DEFAULT 0,
+            refresh_expires bigint(20) unsigned NOT NULL DEFAULT 0,
+            created bigint(20) unsigned NOT NULL DEFAULT 0,
+            last_used bigint(20) unsigned NOT NULL DEFAULT 0,
+            PRIMARY KEY  (id),
+            UNIQUE KEY token_hash (token_hash),
+            KEY refresh_hash (refresh_hash)
+        ) {$charset};");
+        dbDelta("CREATE TABLE {$clients} (
+            id varchar(64) NOT NULL,
+            name varchar(100) NOT NULL DEFAULT '',
+            redirect_uris text NOT NULL,
+            created bigint(20) unsigned NOT NULL DEFAULT 0,
+            last_used bigint(20) unsigned NOT NULL DEFAULT 0,
+            PRIMARY KEY  (id),
+            KEY activity (last_used, created)
+        ) {$charset};");
+
+        return self::migrate_options();
+    }
+
+    /**
+     * Moves rows from the options used before 1.3.0. An option is deleted only once every row from it
+     * is in its table, so a host that refuses CREATE TABLE loses nothing and the move is retried.
+     *
+     * @return bool Whether nothing is left to move.
+     */
+    public static function migrate_options()
+    {
+        $done = true;
+
+        $tokens = get_option('ai_bridge_tokens');
+        if (is_array($tokens)) {
+            foreach ($tokens as $id => $row) {
+                if (!self::find_by_token_hash((string) ($row['hash'] ?? ''))) {
+                    self::insert_credential(['id' => (string) $id, 'token_hash' => (string) ($row['hash'] ?? '')] + $row);
+                }
+            }
+            $moved = array_filter($tokens, static function ($row) {
+                return self::find_by_token_hash((string) ($row['hash'] ?? '')) !== null;
+            });
+            if (count($moved) === count($tokens)) {
+                delete_option('ai_bridge_tokens');
+            } else {
+                $done = false;
+            }
+        }
+
+        $clients = get_option('ai_bridge_oauth_clients');
+        if (is_array($clients)) {
+            foreach ($clients as $id => $client) {
+                if (!self::client((string) $id)) {
+                    self::insert_client((string) $id, $client);
+                }
+            }
+            $moved = array_filter(array_keys($clients), static function ($id) {
+                return self::client((string) $id) !== null;
+            });
+            if (count($moved) === count($clients)) {
+                delete_option('ai_bridge_oauth_clients');
+            } else {
+                $done = false;
+            }
+        }
+        return $done;
+    }
+
+    /* Credentials */
+
+    /**
+     * @return array<string, array> Rows keyed by id.
+     */
+    public static function credentials()
+    {
+        global $wpdb;
+        $rows = $wpdb->get_results('SELECT * FROM ' . self::credentials_table() . ' ORDER BY created DESC', ARRAY_A) ?: [];
+        $out = [];
+        foreach ($rows as $row) {
+            $out[$row['id']] = self::typed($row);
+        }
+        return $out;
+    }
+
+    public static function find_by_token_hash($hash)
+    {
+        return self::find_credential('token_hash', $hash);
+    }
+
+    public static function find_by_refresh_hash($hash)
+    {
+        return self::find_credential('refresh_hash', $hash);
+    }
+
+    private static function find_credential($column, $hash)
+    {
+        global $wpdb;
+        $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::credentials_table() . " WHERE {$column} = %s", (string) $hash), ARRAY_A);
+        // The index finds the row; a constant-time comparison confirms it.
+        return $row && hash_equals((string) $row[$column], (string) $hash) ? self::typed($row) : null;
+    }
+
+    /**
+     * @return string The id.
+     */
+    public static function insert_credential(array $row)
+    {
+        global $wpdb;
+        $row += ['id' => bin2hex(random_bytes(8)), 'created' => time()];
+        $data = array_intersect_key($row, array_flip(self::CREDENTIAL_COLUMNS));
+        $wpdb->insert(self::credentials_table(), $data);
+        return $row['id'];
+    }
+
+    public static function touch_credential($id, $time)
+    {
+        global $wpdb;
+        $wpdb->update(self::credentials_table(), ['last_used' => (int) $time], ['id' => (string) $id]);
+    }
+
+    /**
+     * Replaces both hashes only if the refresh token is still the one presented, so a refresh token
+     * used twice at once yields one new pair, not two.
+     */
+    public static function rotate_credential($id, $old_refresh_hash, array $fields)
+    {
+        global $wpdb;
+        $set = array_intersect_key($fields, array_flip(['token_hash', 'refresh_hash', 'expires', 'refresh_expires']));
+        $changed = $wpdb->update(self::credentials_table(), $set, ['id' => (string) $id, 'refresh_hash' => (string) $old_refresh_hash]);
+        return $changed === 1;
+    }
+
+    public static function delete_credential($id)
+    {
+        global $wpdb;
+        return (bool) $wpdb->delete(self::credentials_table(), ['id' => (string) $id]);
+    }
+
+    public static function delete_expired_oauth($now)
+    {
+        global $wpdb;
+        $wpdb->query($wpdb->prepare('DELETE FROM ' . self::credentials_table() . " WHERE kind = 'oauth' AND refresh_expires < %d", (int) $now));
+    }
+
+    private static function typed(array $row)
+    {
+        foreach (['user_id', 'expires', 'refresh_expires', 'created', 'last_used'] as $key) {
+            $row[$key] = (int) $row[$key];
+        }
+        // The old option rows called the access token hash "hash".
+        $row['hash'] = $row['token_hash'];
+        return $row;
+    }
+
+    /* OAuth clients */
+
+    public static function client($id)
+    {
+        global $wpdb;
+        $row = $wpdb->get_row($wpdb->prepare('SELECT * FROM ' . self::clients_table() . ' WHERE id = %s', (string) $id), ARRAY_A);
+        if (!$row) {
+            return null;
+        }
+        $row['redirect_uris'] = json_decode((string) $row['redirect_uris'], true) ?: [];
+        $row['created'] = (int) $row['created'];
+        $row['last_used'] = (int) $row['last_used'];
+        return $row;
+    }
+
+    public static function insert_client($id, array $client)
+    {
+        global $wpdb;
+        $wpdb->insert(self::clients_table(), [
+            'id' => (string) $id,
+            'name' => (string) ($client['name'] ?? ''),
+            'redirect_uris' => wp_json_encode(array_values((array) ($client['redirect_uris'] ?? []))),
+            'created' => (int) ($client['created'] ?? time()),
+            'last_used' => (int) ($client['last_used'] ?? 0),
+        ]);
+    }
+
+    public static function touch_client($id, $time)
+    {
+        global $wpdb;
+        $wpdb->update(self::clients_table(), ['last_used' => (int) $time], ['id' => (string) $id]);
+    }
+
+    /**
+     * Drops the least recently active clients above the limit.
+     */
+    public static function trim_clients($max)
+    {
+        global $wpdb;
+        $table = self::clients_table();
+        $excess = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table}") - (int) $max;
+        if ($excess <= 0) {
+            return;
+        }
+        $ids = $wpdb->get_col($wpdb->prepare("SELECT id FROM {$table} ORDER BY GREATEST(last_used, created) ASC LIMIT %d", $excess));
+        foreach ($ids as $id) {
+            $wpdb->delete($table, ['id' => $id]);
+        }
+    }
+}

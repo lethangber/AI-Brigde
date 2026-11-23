@@ -2,7 +2,7 @@
 // Isolated rendering fixture. No WordPress account or real credentials are used.
 define('ABSPATH', __DIR__);
 define('MINUTE_IN_SECONDS', 60);
-define('AI_BRIDGE_VERSION', '1.2.0');
+define('AI_BRIDGE_VERSION', '1.3.0');
 define('AI_BRIDGE_DIR', dirname(__DIR__) . '/ai-bridge/');
 class AI_Bridge_Server { public static function url() { return 'https://example.test/wp-json/ai-bridge/v1/mcp'; } }
 class AI_Bridge_Auth {

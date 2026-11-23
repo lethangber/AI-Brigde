@@ -1,0 +1,31 @@
+---
+name: ai-bridge
+description: Work on a live WordPress site through its AI Bridge MCP server (tools such as site_info, post_save, file_edit, php_execute, cache_clear, page_check). Use whenever a task reads or changes content, SEO fields, files, settings, plugins or the database of a WordPress site connected through an MCP server named ai-bridge-*.
+---
+
+# AI Bridge
+
+The MCP server is a live site. Every change is immediately public unless you save drafts.
+
+## Start
+
+1. Call `site_info`. It names the theme, plugins, permalinks, web server and `connection.scope` (read, content or full). Do not call tools the scope forbids.
+2. Read `site_info.integrations`. It tells you which plugin owns each kind of setting:
+   - `seo`: change titles, descriptions, focus keywords and canonicals through the listed `post_meta` keys in `post_save` → `meta`. When `post_meta` is null (All in One SEO), use that plugin's own API through `php_execute`.
+   - `builder`: Elementor pages keep their layout in `_elementor_data`, not in `post_content`. Change them with Elementor's API, then call `elementor_flush_css`.
+   - `cache`: after any visible change, call `cache_clear` with the changed `post_ids` or `urls`.
+3. If a plugin registers WordPress abilities, `ability_list` shows them. Prefer an ability over raw PHP when one does the job (for example `rank-math/...`, `woocommerce/...`).
+
+## Change safely
+
+- Prefer dedicated tools: `post_save`, `media_sideload`, `option_set`, `file_edit`, `htaccess_write`. Use `php_execute` only when none fits.
+- Files: `file_write`, `file_edit` and `file_delete` back up first; `backup_list` and `backup_restore` undo them. PHP with a syntax error is refused.
+- `.htaccess`: use `htaccess_write` with a named `block`. A change that breaks the home page or the MCP route is rolled back automatically.
+- Database: call `db_export` on the tables before `db_execute`. Never search and replace serialized data with SQL; use `wp_cli` `search-replace` or PHP.
+- Editing a theme's `functions.php` or a plugin file runs on every request. Keep edits small and call `page_check` on the home page after each one. A fatal error can cut this connection; then the owner must restore the backup by FTP.
+
+## Verify
+
+After a change, call `page_check` on the affected URL. It returns the status, redirects, cache headers, title, description, robots, canonical, H1, hreflang, Open Graph and JSON-LD types, so you can confirm the visitor sees the change. Pass `user_agent: "googlebot"` to see what Google gets.
+
+Report what you changed, where, the backup ids, and what `page_check` showed.

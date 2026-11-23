@@ -6,7 +6,7 @@ WordPress plugin and MCP server. It lets AI agents such as Claude Code and Curso
 
 1. Zip the `ai-bridge` folder (or use `dist/ai-bridge.zip`) and upload it under **Plugins → Add New**.
 2. Open **AI Bridge** in wp-admin, turn the server on, and create a token.
-3. Pick your AI tool and how to connect. The page gives you a prompt to paste into the tool, and the manual configuration.
+3. Keep **Any AI app** to get one prompt that works in every app, or pick an app for its exact configuration. Paste the prompt into the app: it recognises which app it is, configures itself, checks the connection and installs the agent skill where the app supports skills.
 
 ## Connection methods
 
@@ -53,6 +53,8 @@ SQL queries require `full`, because database rows can expose password hashes and
 - **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export`
 - **Code:** `php_execute` `wp_cli`
 - **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `media_sideload` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `theme_list` `theme_install` `theme_switch`
+- **Site checks:** `cache_clear` `page_check`
+- **Abilities** (WordPress 6.9+): `ability_list` `ability_get` `ability_run`
 
 Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Bridge_Tools::add()`.
 
@@ -67,6 +69,18 @@ Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Br
 
 These limit mistakes. They do not contain a `full` token, which can undo any of them.
 
+## Skills and other plugins
+
+Agent skills work best when they learn the site from AI Bridge instead of hard-coding it:
+
+- `site_info.integrations` names the SEO plugin, page builder, shop, cache and translation plugins. For Rank Math, Yoast SEO, SEOPress and The SEO Framework it lists the post meta keys for title, description, focus keyword and canonical, which `post_save` accepts in `meta`. All in One SEO keeps these fields in its own table.
+- Abilities that plugins register with the WordPress Abilities API, such as `rank-math/...` or `woocommerce/...`, run through `ability_run` with the ability's own permission check. A skill written for an Abilities MCP server (`discover-abilities`, `get-ability-info`, `execute-ability`) maps to `ability_list`, `ability_get` and `ability_run`.
+- Read and Content connections may run only abilities marked read-only that their plugin also publishes for REST or MCP. Everything else needs Full. The `ai_bridge_ability_scope` filter changes this per ability.
+- Tools that change nothing carry `readOnlyHint`, so clients can approve them without asking.
+- `cache_clear` purges WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, WP Fastest Cache, FlyingPress, SiteGround Optimizer, Breeze, Hummingbird, Nginx Helper and Autoptimize, per post or URL where the plugin allows it. `page_check` then fetches the page and reports status, redirects, cache headers and SEO tags. Read and Content connections may only check this site.
+- The agent skill (`ai-bridge/skill/SKILL.md`, also under **Settings**) teaches an app this workflow. Claude Code reads it from `~/.claude/skills/ai-bridge/`, Codex from `~/.codex/skills/ai-bridge/`.
+- **Settings → Share tools with other MCP plugins** registers every tool as an `ai-bridge/…` ability, so servers built on the Abilities API, such as the WordPress MCP Adapter, can call them. It is off by default. Only administrators can run them, with full access. `ability_run` refuses these names, so a Read or Content token cannot reach full access through them.
+
 ## Known limits
 
 - **A fatal error can lock you out.** PHP that passes the syntax check can still crash every request, including MCP. Recover by FTP or the hosting file manager: rename the broken plugin or restore the copy from `wp-content/ai-bridge-backups-*/`.
@@ -74,9 +88,22 @@ These limit mistakes. They do not contain a `full` token, which can undo any of 
 - The `.htaccess` test covers only the home page and the MCP route, so a rule that breaks another URL stays in place. If the site cannot call itself, the change is kept and the result says `verified: false`. Visitors can see a bad rule for the few seconds the test takes. `file_move`, `file_delete` and `backup_restore` do not run the test.
 - `.htaccess` has no effect on nginx. The tools still write the file and return a warning.
 - `wp_cli` needs WP-CLI on the server and `proc_open` enabled.
-- Tokens and OAuth clients use shared WordPress options. Concurrent credential creation, refresh or revocation can overwrite another request's update; transactional per-credential storage is a future improvement.
+- `cache_clear` does not reach host or CDN caches (Cloudflare, Varnish) unless a supported plugin manages them.
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.3.0
+
+- One setup prompt for every AI app. It holds each app's configuration; the app finds its own section, configures itself and verifies with `site_info`. Browser apps reply with their own steps.
+- Agent skill for apps that support Agent Skills, linked from the prompt and downloadable under **Settings**.
+- `cache_clear` and `page_check` tools.
+- Optional sharing of all tools through the WordPress Abilities API.
+- Tokens, OAuth credentials and OAuth clients are stored one row each in `{prefix}ai_bridge_credentials` and `{prefix}ai_bridge_clients`, so concurrent sign-ins, refreshes and revocations no longer overwrite each other. A refresh token used twice at once yields one new pair. Existing connections move over automatically on the first request after the update.
+- Redesigned admin screen: status, 24-hour activity, and tabs for connecting, connections, activity and settings.
+- WordPress Abilities API gateway: `ability_list`, `ability_get`, `ability_run`.
+- `site_info` reports the SEO, builder, shop, cache and translation plugins, SEO meta keys, the web server and the number of abilities.
+- `db_query`, `option_get` and `runtime_info` are annotated read-only.
+- Connection instructions tell agents where plugin settings live and to clear Elementor CSS and caches after edits.
 
 ## 1.2.0
 
@@ -93,6 +120,9 @@ Standalone regression checks (PHP 7.4+, Node and Playwright with Microsoft Edge 
 ```sh
 php tests/oauth-unit.php
 php tests/htaccess-unit.php
+php tests/abilities-unit.php
+php tests/store-unit.php
+php tests/site-unit.php
 node tests/connect-ui.mjs
 ```
 

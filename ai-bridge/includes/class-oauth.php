@@ -12,7 +12,6 @@ if (!defined('ABSPATH')) {
  */
 class AI_Bridge_OAuth
 {
-    const CLIENTS_OPTION = 'ai_bridge_oauth_clients';
     const MAX_CLIENTS = 200;
     const REGISTRATIONS_PER_HOUR = 30;
     const CODE_TTL = 600;
@@ -153,15 +152,8 @@ class AI_Bridge_OAuth
         $name = is_string($name) && $name !== '' ? substr(sanitize_text_field($name), 0, 100) : 'MCP client';
         $id = 'aib_c_' . bin2hex(random_bytes(16));
 
-        $clients = self::clients();
-        $clients[$id] = ['name' => $name, 'redirect_uris' => array_values($uris), 'created' => time(), 'last_used' => 0];
-        if (count($clients) > self::MAX_CLIENTS) {
-            uasort($clients, static function ($a, $b) {
-                return max($a['last_used'], $a['created']) <=> max($b['last_used'], $b['created']);
-            });
-            array_shift($clients);
-        }
-        update_option(self::CLIENTS_OPTION, $clients, false);
+        AI_Bridge_Store::insert_client($id, ['name' => $name, 'redirect_uris' => $uris, 'created' => time()]);
+        AI_Bridge_Store::trim_clients(self::MAX_CLIENTS);
 
         return new WP_REST_Response([
             'client_id' => $id,
@@ -172,12 +164,6 @@ class AI_Bridge_OAuth
             'response_types' => ['code'],
             'token_endpoint_auth_method' => 'none',
         ], 201, ['Cache-Control' => 'no-store']);
-    }
-
-    private static function clients()
-    {
-        $clients = get_option(self::CLIENTS_OPTION, []);
-        return is_array($clients) ? $clients : [];
     }
 
     /**
@@ -245,8 +231,7 @@ class AI_Bridge_OAuth
 
         $client_id = $param('client_id');
         $redirect_uri = $param('redirect_uri');
-        $clients = self::clients();
-        $client = $clients[$client_id] ?? null;
+        $client = $client_id !== '' ? AI_Bridge_Store::client($client_id) : null;
 
         // Until both are verified the redirect URI cannot be trusted, so errors stay on this page.
         if (!$client || !self::redirect_uri_matches($client['redirect_uris'], $redirect_uri)) {
@@ -305,8 +290,7 @@ class AI_Bridge_OAuth
             'resource' => $resource,
         ], self::CODE_TTL);
 
-        $clients[$client_id]['last_used'] = time();
-        update_option(self::CLIENTS_OPTION, $clients, false);
+        AI_Bridge_Store::touch_client($client_id, time());
 
         self::redirect_back($redirect_uri, ['code' => $code, 'state' => $state, 'iss' => self::issuer()]);
     }
@@ -430,25 +414,20 @@ code{word-break:break-all}
             return self::token_error('invalid_grant', 'The approving user is no longer an administrator.');
         }
 
-        $clients = self::clients();
-        $name = $clients[$stored['client_id']]['name'] ?? 'MCP client';
+        $client = AI_Bridge_Store::client($stored['client_id']);
         $tokens = self::new_token_pair();
 
-        $rows = AI_Bridge_Auth::all();
-        $rows[bin2hex(random_bytes(8))] = [
+        AI_Bridge_Store::insert_credential([
             'kind' => 'oauth',
-            'label' => $name,
+            'label' => $client['name'] ?? 'MCP client',
             'scope' => $stored['scope'],
             'user_id' => (int) $stored['user_id'],
             'client_id' => $stored['client_id'],
-            'hash' => AI_Bridge_Auth::hash($tokens['access']),
+            'token_hash' => AI_Bridge_Auth::hash($tokens['access']),
             'refresh_hash' => AI_Bridge_Auth::hash($tokens['refresh']),
             'expires' => time() + self::ACCESS_TTL,
             'refresh_expires' => time() + self::REFRESH_TTL,
-            'created' => time(),
-            'last_used' => 0,
-        ];
-        AI_Bridge_Auth::save($rows);
+        ]);
 
         return self::token_response($tokens, $stored['scope']);
     }
@@ -461,38 +440,31 @@ code{word-break:break-all}
         }
         $hash = AI_Bridge_Auth::hash((string) $request->get_param('refresh_token'));
         $client_id = (string) $request->get_param('client_id');
-        $rows = AI_Bridge_Auth::all();
-
-        foreach ($rows as $id => $row) {
-            if (empty($row['refresh_hash']) || !hash_equals($row['refresh_hash'], $hash)) {
-                continue;
-            }
-            if (!hash_equals($row['client_id'], $client_id) || (int) $row['refresh_expires'] < time() || !AI_Bridge_Auth::user_is_allowed((int) $row['user_id'])) {
-                return self::token_error('invalid_grant', 'The refresh token is not valid.');
-            }
-
-            // Rotated on every use, so a stolen refresh token stops working once the real client refreshes.
-            $tokens = self::new_token_pair();
-            $rows[$id]['hash'] = AI_Bridge_Auth::hash($tokens['access']);
-            $rows[$id]['refresh_hash'] = AI_Bridge_Auth::hash($tokens['refresh']);
-            $rows[$id]['expires'] = time() + self::ACCESS_TTL;
-            $rows[$id]['refresh_expires'] = time() + self::REFRESH_TTL;
-            AI_Bridge_Auth::save($rows);
-            return self::token_response($tokens, $row['scope']);
+        $row = AI_Bridge_Store::find_by_refresh_hash($hash);
+        if (!$row || $row['kind'] !== 'oauth' || !hash_equals($row['client_id'], $client_id) || $row['refresh_expires'] < time() || !AI_Bridge_Auth::user_is_allowed($row['user_id'])) {
+            return self::token_error('invalid_grant', 'The refresh token is not valid.');
         }
-        return self::token_error('invalid_grant', 'The refresh token is not valid.');
+
+        // Rotated on every use, so a stolen refresh token stops working once the real client refreshes.
+        $tokens = self::new_token_pair();
+        $rotated = AI_Bridge_Store::rotate_credential($row['id'], $hash, [
+            'token_hash' => AI_Bridge_Auth::hash($tokens['access']),
+            'refresh_hash' => AI_Bridge_Auth::hash($tokens['refresh']),
+            'expires' => time() + self::ACCESS_TTL,
+            'refresh_expires' => time() + self::REFRESH_TTL,
+        ]);
+        if (!$rotated) {
+            return self::token_error('invalid_grant', 'The refresh token is not valid.');
+        }
+        return self::token_response($tokens, $row['scope']);
     }
 
     public static function handle_revoke(WP_REST_Request $request)
     {
         $hash = AI_Bridge_Auth::hash((string) $request->get_param('token'));
-        $rows = AI_Bridge_Auth::all();
-        foreach ($rows as $id => $row) {
-            if (($row['kind'] ?? '') === 'oauth' && (hash_equals($row['hash'], $hash) || hash_equals((string) $row['refresh_hash'], $hash))) {
-                unset($rows[$id]);
-                AI_Bridge_Auth::save($rows);
-                break;
-            }
+        $row = AI_Bridge_Store::find_by_token_hash($hash) ?: AI_Bridge_Store::find_by_refresh_hash($hash);
+        if ($row && $row['kind'] === 'oauth') {
+            AI_Bridge_Store::delete_credential($row['id']);
         }
         // RFC 7009: the answer is the same for tokens that do not exist.
         return new WP_REST_Response(null, 200);
@@ -500,13 +472,7 @@ code{word-break:break-all}
 
     public static function prune()
     {
-        $rows = AI_Bridge_Auth::all();
-        $kept = array_filter($rows, static function ($row) {
-            return ($row['kind'] ?? '') !== 'oauth' || (int) $row['refresh_expires'] >= time();
-        });
-        if (count($kept) !== count($rows)) {
-            AI_Bridge_Auth::save($kept);
-        }
+        AI_Bridge_Store::delete_expired_oauth(time());
     }
 
     private static function new_token_pair()

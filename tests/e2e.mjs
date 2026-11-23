@@ -88,6 +88,33 @@ check('unknown tool -> -32602', r.json?.error?.code === -32602, r.text);
 t = await tool('site_info', {}, readToken);
 check('site_info', t.data?.table_prefix && t.data.connection.scope === 'read', JSON.stringify(t));
 
+check('site_info reports integrations', typeof t.data?.integrations === 'object' && typeof t.data?.server?.reads_htaccess === 'boolean', JSON.stringify(t));
+check('read-only full tools are annotated read-only', (await rpc('tools/list', {}, fullToken)).json.result.tools.find((x) => x.name === 'db_query')?.annotations?.readOnlyHint === true);
+
+// WordPress Abilities API (core since 6.9, which ships core/get-site-info).
+if (fullNames.includes('ability_list')) {
+  t = await tool('ability_list', { search: 'core/' }, readToken);
+  check('ability_list shows core abilities', t.data?.abilities?.some((a) => a.name === 'core/get-site-info'), JSON.stringify(t).slice(0, 300));
+  t = await tool('ability_get', { name: 'core/get-site-info' }, readToken);
+  check('ability_get returns a schema', !t.isError && 'input_schema' in t.data, JSON.stringify(t).slice(0, 300));
+  t = await tool('ability_run', { name: 'core/get-site-info' });
+  check('ability_run runs a core ability', !t.isError && typeof t.data === 'object', JSON.stringify(t).slice(0, 300));
+  t = await tool('ability_run', { name: 'nope/nothing' });
+  check('ability_run unknown ability is an error', t.isError === true, JSON.stringify(t));
+} else {
+  console.log('SKIP  Abilities API not available on this WordPress');
+}
+
+// Cache and page checks
+t = await tool('page_check', { url: '/' }, readToken);
+check('page_check reads the home page', t.data?.status === 200 && typeof t.data.title === 'string', JSON.stringify(t).slice(0, 300));
+t = await tool('page_check', { url: 'https://example.com/' }, readToken);
+check('read cannot page_check another site', t.isError === true, JSON.stringify(t));
+t = await tool('cache_clear', {}, contentToken);
+check('cache_clear runs for content', !t.isError && Array.isArray(t.data?.purged), JSON.stringify(t));
+t = await tool('cache_clear', {}, readToken);
+check('read cannot clear caches', t.isError === true, JSON.stringify(t));
+
 // Runtime diagnostics and optional Elementor support.
 t = await tool('runtime_info', {});
 check('runtime_info reports WP-CLI capability', typeof t.data?.wp_cli_available === 'boolean' && typeof t.data?.proc_open === 'boolean', JSON.stringify(t));

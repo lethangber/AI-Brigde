@@ -42,7 +42,6 @@ class AI_Bridge_Logger
             PRIMARY KEY  (id),
             KEY created_at (created_at)
         ) {$charset};");
-        update_option('ai_bridge_db_version', AI_BRIDGE_DB_VERSION, false);
     }
 
     /**
@@ -81,6 +80,22 @@ class AI_Bridge_Logger
         global $wpdb;
         $table = self::table();
         return $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table} ORDER BY id DESC LIMIT %d", $limit));
+    }
+
+    /**
+     * @return array{calls: int, errors: int, last: string|null} Counts for the last 24 hours, and the time of the latest call in UTC.
+     */
+    public static function stats()
+    {
+        global $wpdb;
+        $table = self::table();
+        $since = gmdate('Y-m-d H:i:s', time() - DAY_IN_SECONDS);
+        $row = $wpdb->get_row($wpdb->prepare("SELECT COUNT(*) AS calls, SUM(status = 'error') AS errors FROM {$table} WHERE created_at >= %s", $since), ARRAY_A);
+        return [
+            'calls' => (int) ($row['calls'] ?? 0),
+            'errors' => (int) ($row['errors'] ?? 0),
+            'last' => $wpdb->get_var("SELECT MAX(created_at) FROM {$table}") ?: null,
+        ];
     }
 
     public static function prune()

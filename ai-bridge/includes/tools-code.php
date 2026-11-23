@@ -8,7 +8,7 @@ add_action('ai_bridge_register_tools', 'ai_bridge_register_code_tools');
 
 function ai_bridge_register_code_tools()
 {
-    AI_Bridge_Tools::add('runtime_info', 'full', 'Inspect PHP process restrictions and WP-CLI availability without modifying the site. Reports the actual startup error when WP-CLI cannot run.', [], [], 'ai_bridge_runtime_info');
+    AI_Bridge_Tools::add('runtime_info', 'full', 'Inspect PHP process restrictions and WP-CLI availability without modifying the site. Reports the actual startup error when WP-CLI cannot run.', [], [], 'ai_bridge_runtime_info', false, true);
     AI_Bridge_Tools::add('elementor_flush_css', 'full', 'Clear Elementor generated CSS and regenerate CSS for selected Elementor documents using the native API. Does not require WP-CLI. Omit post_ids to only clear the generated CSS cache.', [
         'post_ids' => ['type' => 'array', 'items' => ['type' => 'integer', 'minimum' => 1], 'maxItems' => 100],
     ], [], 'ai_bridge_elementor_flush_css');

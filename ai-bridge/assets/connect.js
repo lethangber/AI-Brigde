@@ -95,9 +95,49 @@
     { id: 'other-stdio', label: 'Other (stdio)', config: mcpJson('your client\'s MCP config') },
   ];
 
+  // Not an app: one prompt with every app's configuration, so any agent can set itself up.
+  var UNIVERSAL = { id: 'any', label: 'Any AI app (one prompt for all)', universal: true };
+  var PLACEHOLDER = '<AUTHORIZATION>';
+
   function $(id) { return document.getElementById(id); }
   function currentTool() {
-    return TOOLS.find(function (t) { return t.id === state.tool; }) || TOOLS[0];
+    if (state.tool === UNIVERSAL.id) return UNIVERSAL;
+    return TOOLS.find(function (t) { return t.id === state.tool; }) || UNIVERSAL;
+  }
+
+  function skillStep() {
+    return 'If your app supports Agent Skills (Claude Code: ~/.claude/skills/, Codex: ~/.codex/skills/), download ' + data.skillUrl + ' and save it as ai-bridge/SKILL.md in that folder. It explains how to work safely on this site.';
+  }
+
+  function buildUniversalPrompt(header) {
+    var lines = [
+      'Connect yourself to my WordPress site as an MCP server.',
+      '',
+      '- Server name: ' + name,
+      '- Server URL: ' + url,
+      header
+        ? '- Authentication: an HTTP Authorization header. Wherever a configuration below says ' + PLACEHOLDER + ', use this value, which is a secret to keep out of Git and shared files: ' + header
+        : '- Authentication: OAuth. After adding the server, start the sign-in your app offers. WordPress opens in the browser and I approve access there.',
+      '',
+      'Steps:',
+      '1. Work out which AI app you are running in, find its section below and apply exactly that configuration. If your app is not listed, use "Other (HTTP)" when it supports remote HTTP servers, otherwise "Other (stdio)".',
+      '2. If you cannot change your own MCP configuration from here, for example because you run in a browser, give me the steps from your section instead.',
+      '3. Reload the MCP connection if your app needs it, list the server\'s tools and call site_info. If that fails, show me the exact error before changing anything.',
+      '4. ' + skillStep(),
+      '5. Only if I ask: add the same server to my other AI apps on this computer, using their sections below.',
+      '',
+      'Do not ask me to confirm choices already made here.',
+    ];
+    TOOLS.forEach(function (tool) {
+      lines.push('', '## ' + tool.label);
+      if (tool.web) {
+        lines.push(tool.web.steps + ' Server URL: ' + url + (data.publicHttps ? '' : ' (This app connects from the internet, so it needs the site on public HTTPS.)'));
+        return;
+      }
+      var result = tool.config(header ? PLACEHOLDER : '');
+      lines.push(result.where, '```', result.text, '```');
+    });
+    return lines.join('\n');
   }
   function show(el, visible) { el.hidden = !visible; }
 
@@ -115,6 +155,8 @@
       result.text,
       '',
       'Do not ask me to confirm choices already specified above. After writing the config, reload the MCP session if the client needs it, then verify by listing the server\'s tools and calling site_info. If that fails, show me the exact error before proposing changes. If you cannot change the config of this tool from here, tell me to apply the configuration manually.',
+      '',
+      skillStep(),
     ].join('\n');
   }
 
@@ -158,6 +200,13 @@
     if (!ready) return;
 
     var header = hasSecret ? secret.header : '';
+    if (tool.universal) {
+      show($('aib-manual-box'), false);
+      $('aib-intro').textContent = 'Paste this prompt into any AI app that can use MCP. The app finds its own section and configures itself; apps in a browser tell you the steps instead.';
+      $('aib-prompt').textContent = buildUniversalPrompt(header);
+      show($('aib-prompt-warning'), !!header);
+      return;
+    }
     if (tool.web) {
       $('aib-intro').textContent = tool.web.steps + (data.publicHttps ? '' : ' This tool connects from the internet, so it cannot reach this site until the site is on public HTTPS.');
       $('aib-where').textContent = 'Server URL:';
@@ -174,7 +223,7 @@
   }
 
   var toolsBox = $('aib-tools');
-  TOOLS.forEach(function (tool) {
+  [UNIVERSAL].concat(TOOLS).forEach(function (tool) {
     var pill = document.createElement('option');
     pill.value = tool.id;
     pill.textContent = tool.label;

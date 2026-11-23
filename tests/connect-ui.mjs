@@ -13,7 +13,7 @@ try {
   await page.setContent(html);
   await page.addScriptTag({ content: readFileSync('ai-bridge/assets/connect.js', 'utf8') });
   if (process.env.QA_SCREENSHOT) await page.screenshot({ path: process.env.QA_SCREENSHOT, fullPage: true });
-  assert.equal(await page.locator('#aib-tools option').count(), 20);
+  assert.equal(await page.locator('#aib-tools option').count(), 21);
   assert.match(await page.locator('#aib-snippet').innerText(), /fixture-only/);
   assert.equal(await page.evaluate(() => window.AIB_CONNECT.secret), undefined);
   await page.route('https://example.test/**', route => route.fulfill({ json: { jsonrpc: '2.0', id: 'connection-test', result: {} }, headers: { 'access-control-allow-origin': '*' } }));
@@ -26,6 +26,10 @@ try {
   await page.locator('[data-method=oauth]').click();
   assert.doesNotMatch(await page.locator('#aib-snippet').innerText(), /fixture-only/);
   assert.doesNotMatch(await page.locator('#aib-prompt').innerText(), /fixture-only/);
+  await page.locator('#aib-tools').selectOption('any');
+  const universal = await page.locator('#aib-prompt').innerText();
+  assert.match(universal, /## Claude Code[\s\S]*## Cursor[\s\S]*## Other \(stdio\)/);
+  assert.equal(await page.locator('#aib-manual-box').isVisible(), false);
   await page.locator('#aib-tools').selectOption('chatgpt');
   assert.equal(await page.locator('[data-method=token]').isVisible(), false);
   assert.equal(await page.locator('#aib-snippet').innerText(), 'https://example.test/wp-json/ai-bridge/v1/mcp');
@@ -37,5 +41,5 @@ try {
   assert.match(await page.evaluate(() => window.getSelection().toString()), /fixture-only/);
   await page.setViewportSize({ width: 375, height: 900 });
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-  console.log('PASS: application selection, credential cleanup, ping success/401, web OAuth, clipboard fallback, mobile width');
+  console.log('PASS: application selection, universal prompt, credential cleanup, ping success/401, web OAuth, clipboard fallback, mobile width');
 } finally { await browser.close(); }

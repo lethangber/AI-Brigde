@@ -11,7 +11,6 @@ if (!defined('ABSPATH')) {
  */
 class AI_Bridge_Auth
 {
-    const OPTION = 'ai_bridge_tokens';
     const SCOPES = ['read' => 1, 'content' => 2, 'full' => 3];
 
     /** @var array|null The connection handling the current request. */
@@ -102,36 +101,41 @@ class AI_Bridge_Auth
 
     private static function authenticate_token($token)
     {
-        $hash = self::hash($token);
-        $tokens = self::all();
-
-        foreach ($tokens as $id => $row) {
-            if (!hash_equals($row['hash'], $hash)) {
-                continue;
-            }
-            if (!empty($row['expires']) && (int) $row['expires'] < time()) {
-                return self::unauthorized();
-            }
-            if (!self::user_is_allowed((int) $row['user_id'])) {
-                return new WP_Error('ai_bridge_forbidden', 'The owner of this token is no longer an administrator.', ['status' => 403]);
-            }
-
-            wp_set_current_user((int) $row['user_id']);
-            self::$context = [
-                'token_id' => $id,
-                'label' => $row['label'],
-                'scope' => $row['scope'],
-                'user_id' => (int) $row['user_id'],
-            ];
-
-            if (time() - (int) ($row['last_used'] ?? 0) > MINUTE_IN_SECONDS) {
-                $tokens[$id]['last_used'] = time();
-                update_option(self::OPTION, $tokens, false);
-            }
-            return true;
+        $row = AI_Bridge_Store::find_by_token_hash(self::hash($token));
+        if (!$row || (!empty($row['expires']) && $row['expires'] < time())) {
+            return self::unauthorized();
+        }
+        if (!self::user_is_allowed($row['user_id'])) {
+            return new WP_Error('ai_bridge_forbidden', 'The owner of this token is no longer an administrator.', ['status' => 403]);
         }
 
-        return self::unauthorized();
+        wp_set_current_user($row['user_id']);
+        self::$context = [
+            'token_id' => $row['id'],
+            'label' => $row['label'],
+            'scope' => $row['scope'],
+            'user_id' => $row['user_id'],
+        ];
+
+        if (time() - $row['last_used'] > MINUTE_IN_SECONDS) {
+            AI_Bridge_Store::touch_credential($row['id'], time());
+        }
+        return true;
+    }
+
+    /**
+     * Runs a callback as a connection that is not an MCP request, such as an ability run by a signed-in
+     * administrator, then restores the previous context.
+     */
+    public static function run_as(array $context, callable $callback)
+    {
+        $previous = self::$context;
+        self::$context = $context;
+        try {
+            return $callback();
+        } finally {
+            self::$context = $previous;
+        }
     }
 
     private static function unauthorized()
@@ -193,8 +197,7 @@ class AI_Bridge_Auth
 
     public static function all()
     {
-        $tokens = get_option(self::OPTION, []);
-        return is_array($tokens) ? $tokens : [];
+        return AI_Bridge_Store::credentials();
     }
 
     /**
@@ -203,30 +206,20 @@ class AI_Bridge_Auth
     public static function create($label, $scope, $user_id, $expires_at = 0)
     {
         $token = 'aib_' . bin2hex(random_bytes(32));
-        $tokens = self::all();
-        $tokens[bin2hex(random_bytes(8))] = [
-            'label' => $label,
+        AI_Bridge_Store::insert_credential([
+            'kind' => 'token',
+            'label' => substr((string) $label, 0, 191),
             'scope' => isset(self::SCOPES[$scope]) ? $scope : 'read',
             'user_id' => (int) $user_id,
-            'hash' => self::hash($token),
-            'created' => time(),
+            'token_hash' => self::hash($token),
             'expires' => (int) $expires_at,
-            'last_used' => 0,
-        ];
-        update_option(self::OPTION, $tokens, false);
+        ]);
         return $token;
     }
 
     public static function revoke($id)
     {
-        $tokens = self::all();
-        unset($tokens[$id]);
-        update_option(self::OPTION, $tokens, false);
-    }
-
-    public static function save(array $tokens)
-    {
-        update_option(self::OPTION, $tokens, false);
+        AI_Bridge_Store::delete_credential($id);
     }
 
     public static function hash($token)
