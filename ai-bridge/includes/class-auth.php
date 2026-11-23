@@ -12,6 +12,9 @@ if (!defined('ABSPATH')) {
 class AI_Bridge_Auth
 {
     const SCOPES = ['read' => 1, 'content' => 2, 'full' => 3];
+    const AUTH_FAILURES_PER_WINDOW = 60;
+    const AUTH_WINDOW_SECONDS = 600;
+    const AUTH_LOG_PER_HOUR = 20;
 
     /** @var array|null The connection handling the current request. */
     private static $context = null;
@@ -76,7 +79,12 @@ class AI_Bridge_Auth
 
         $origin_error = self::check_origin($request);
         if ($origin_error) {
+            self::record_auth_failure('Rejected origin: ' . (string) $request->get_header('origin'));
             return $origin_error;
+        }
+
+        if (self::is_rate_limited()) {
+            return new WP_Error('ai_bridge_rate_limited', 'Too many failed authentication attempts. Try again later.', ['status' => 429]);
         }
 
         $token = self::read_bearer_token($request);
@@ -96,6 +104,7 @@ class AI_Bridge_Auth
             return true;
         }
 
+        self::record_auth_failure('Missing or invalid credentials.');
         return self::unauthorized();
     }
 
@@ -103,9 +112,11 @@ class AI_Bridge_Auth
     {
         $row = AI_Bridge_Store::find_by_token_hash(self::hash($token));
         if (!$row || (!empty($row['expires']) && $row['expires'] < time())) {
+            self::record_auth_failure('Invalid or expired bearer token.');
             return self::unauthorized();
         }
         if (!self::user_is_allowed($row['user_id'])) {
+            self::record_auth_failure('Token owner is no longer an administrator.');
             return new WP_Error('ai_bridge_forbidden', 'The owner of this token is no longer an administrator.', ['status' => 403]);
         }
 
@@ -201,12 +212,12 @@ class AI_Bridge_Auth
     }
 
     /**
-     * @return string The plain token. It is only ever available here; just its hash is stored.
+     * @return string|WP_Error The plain token, or WP_Error if saving failed.
      */
     public static function create($label, $scope, $user_id, $expires_at = 0)
     {
         $token = 'aib_' . bin2hex(random_bytes(32));
-        AI_Bridge_Store::insert_credential([
+        $id = AI_Bridge_Store::insert_credential([
             'kind' => 'token',
             'label' => substr((string) $label, 0, 191),
             'scope' => isset(self::SCOPES[$scope]) ? $scope : 'read',
@@ -214,12 +225,52 @@ class AI_Bridge_Auth
             'token_hash' => self::hash($token),
             'expires' => (int) $expires_at,
         ]);
+        if ($id === false) {
+            return new WP_Error('store_failed', 'Could not save the access token to the database.');
+        }
         return $token;
     }
 
     public static function revoke($id)
     {
         AI_Bridge_Store::delete_credential($id);
+    }
+
+    public static function revoke_all()
+    {
+        return AI_Bridge_Store::delete_all_credentials();
+    }
+
+    private static function is_rate_limited()
+    {
+        if (!function_exists('get_transient')) {
+            return false;
+        }
+        $limit = (int) apply_filters('ai_bridge_auth_rate_limit', self::AUTH_FAILURES_PER_WINDOW);
+        if ($limit <= 0) {
+            return false;
+        }
+        $key = 'ai_bridge_auth_fail_' . md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        return (int) get_transient($key) >= $limit;
+    }
+
+    private static function record_auth_failure($reason)
+    {
+        if (function_exists('get_transient') && function_exists('set_transient')) {
+            $ip_hash = md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+            $fail_key = 'ai_bridge_auth_fail_' . $ip_hash;
+            set_transient($fail_key, (int) get_transient($fail_key) + 1, self::AUTH_WINDOW_SECONDS);
+
+            $log_key = 'ai_bridge_auth_log_' . $ip_hash;
+            $logged = (int) get_transient($log_key);
+            if ($logged >= self::AUTH_LOG_PER_HOUR) {
+                return;
+            }
+            set_transient($log_key, $logged + 1, HOUR_IN_SECONDS);
+        }
+        if (class_exists('AI_Bridge_Logger')) {
+            AI_Bridge_Logger::log_event('auth_failed', 'error', $reason);
+        }
     }
 
     public static function hash($token)

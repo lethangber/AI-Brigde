@@ -54,14 +54,22 @@ function ai_bridge_php_execute($args)
     }
     restore_error_handler();
 
-    if ($value !== null && wp_json_encode($value) === false) {
+    $utf8_cut = static function ($text, $bytes) {
+        return function_exists('mb_strcut') ? mb_strcut($text, 0, $bytes, 'UTF-8') : substr($text, 0, $bytes);
+    };
+    $encoded_return = $value !== null ? wp_json_encode($value) : null;
+    if ($value !== null && $encoded_return === false) {
         $value = print_r($value, true);
+        $encoded_return = wp_json_encode($value);
+    }
+    if (is_string($encoded_return) && strlen($encoded_return) > MB_IN_BYTES) {
+        $value = $utf8_cut(is_string($value) ? $value : $encoded_return, MB_IN_BYTES) . '... [truncated]';
     }
 
     return [
         'success' => $failure === null,
         'return' => $value,
-        'output' => strlen($output) > MB_IN_BYTES ? substr($output, 0, MB_IN_BYTES) . '... [truncated]' : $output,
+        'output' => strlen($output) > MB_IN_BYTES ? $utf8_cut($output, MB_IN_BYTES) . '... [truncated]' : $output,
         'errors' => $errors,
         'exception' => $failure,
     ];
@@ -104,6 +112,23 @@ function ai_bridge_wp_cli($args)
 
     $stdout = '';
     $stderr = '';
+    $stdout_truncated = false;
+    $stderr_truncated = false;
+    $max_stream = MB_IN_BYTES;
+    $append_capped = static function (&$buffer, $chunk, &$truncated) use ($max_stream) {
+        if ($chunk === '' || $truncated) {
+            return;
+        }
+        $remaining = $max_stream - strlen($buffer);
+        if (strlen($chunk) > $remaining) {
+            $take = max(0, $remaining);
+            $cut = $take > 0 ? (function_exists('mb_strcut') ? mb_strcut($chunk, 0, $take, 'UTF-8') : substr($chunk, 0, $take)) : '';
+            $buffer .= $cut . '... [truncated]';
+            $truncated = true;
+        } else {
+            $buffer .= $chunk;
+        }
+    };
     $exit_code = null;
     $timed_out = false;
     $deadline = time() + (int) ($args['timeout'] ?? 120);
@@ -112,8 +137,8 @@ function ai_bridge_wp_cli($args)
     }
 
     while (true) {
-        $stdout .= (string) stream_get_contents($pipes[1]);
-        $stderr .= (string) stream_get_contents($pipes[2]);
+        $append_capped($stdout, (string) stream_get_contents($pipes[1]), $stdout_truncated);
+        $append_capped($stderr, (string) stream_get_contents($pipes[2]), $stderr_truncated);
 
         $status = proc_get_status($process);
         if (!$status['running']) {
@@ -128,8 +153,8 @@ function ai_bridge_wp_cli($args)
         usleep(50000);
     }
 
-    $stdout .= (string) stream_get_contents($pipes[1]);
-    $stderr .= (string) stream_get_contents($pipes[2]);
+    $append_capped($stdout, (string) stream_get_contents($pipes[1]), $stdout_truncated);
+    $append_capped($stderr, (string) stream_get_contents($pipes[2]), $stderr_truncated);
     fclose($pipes[1]);
     fclose($pipes[2]);
     proc_close($process);

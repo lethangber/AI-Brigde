@@ -30,18 +30,20 @@ function ai_bridge_register_file_tools()
         'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000],
     ], ['path', 'query'], 'ai_bridge_file_search');
 
-    AI_Bridge_Tools::add('file_write', 'full', 'Create or replace a file anywhere in the installation. Backs up the old version. PHP with a syntax error is refused unless skip_syntax_check is true.', [
+    AI_Bridge_Tools::add('file_write', 'full', 'Create or replace a file anywhere in the installation. Backs up the old version. PHP with a syntax error is refused unless skip_syntax_check is true, and PHP writes automatically probe the home page and MCP route and roll back on regression unless verify_php is false.', [
         'path' => $path,
         'content' => ['type' => 'string'],
         'encoding' => ['type' => 'string', 'enum' => ['utf8', 'base64']],
         'skip_syntax_check' => ['type' => 'boolean'],
+        'verify_php' => ['type' => 'boolean', 'description' => 'Probe the home page and MCP route after writing PHP and roll back if either breaks. Default true.'],
     ], ['path', 'content'], 'ai_bridge_file_write', true);
 
-    AI_Bridge_Tools::add('file_edit', 'full', 'Replace exact text in a file. old_text must be unique unless replace_all is true. Backs up the old version and checks PHP syntax.', [
+    AI_Bridge_Tools::add('file_edit', 'full', 'Replace exact text in a file. old_text must be unique unless replace_all is true. Backs up the old version, checks PHP syntax, and probes PHP edits with automatic rollback unless verify_php is false.', [
         'path' => $path,
         'old_text' => ['type' => 'string', 'minLength' => 1],
         'new_text' => ['type' => 'string'],
         'replace_all' => ['type' => 'boolean'],
+        'verify_php' => ['type' => 'boolean', 'description' => 'Probe the home page and MCP route after editing PHP and roll back if either breaks. Default true.'],
     ], ['path', 'old_text', 'new_text'], 'ai_bridge_file_edit', true);
 
     AI_Bridge_Tools::add('file_move', 'full', 'Move or rename a file or directory. Refuses to overwrite.', [
@@ -75,6 +77,11 @@ function ai_bridge_register_file_tools()
         'block' => ['type' => 'string', 'description' => 'Block name, written as # BEGIN name and # END name. New blocks go above the WordPress block. The WordPress block itself is refused.'],
         'rules' => ['type' => 'string', 'description' => 'The rules inside the block.'],
     ], [], 'ai_bridge_htaccess_write', true);
+
+    AI_Bridge_Tools::add('debug_log_read', 'read', 'Read the last N lines of WordPress debug.log without loading the whole file into memory.', [
+        'lines' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'description' => 'Lines from the end of the log. Default 100.'],
+        'search' => ['type' => 'string', 'description' => 'Optional case-insensitive filter applied to the returned lines.'],
+    ], [], 'ai_bridge_debug_log_read');
 }
 
 /**
@@ -144,8 +151,14 @@ function ai_bridge_file_list($args)
     }
 
     $limit = (int) ($args['limit'] ?? 500);
-    $inner = new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS);
-    $iterator = !empty($args['recursive']) ? new RecursiveIteratorIterator($inner, RecursiveIteratorIterator::SELF_FIRST) : $inner;
+    try {
+        $inner = new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS);
+        $iterator = !empty($args['recursive'])
+            ? new RecursiveIteratorIterator($inner, RecursiveIteratorIterator::SELF_FIRST, RecursiveIteratorIterator::CATCH_GET_CHILD)
+            : $inner;
+    } catch (UnexpectedValueException $e) {
+        return new WP_Error('unreadable_directory', 'Could not open directory: ' . $path);
+    }
 
     $entries = [];
     $truncated = false;
@@ -154,11 +167,22 @@ function ai_bridge_file_list($args)
             $truncated = true;
             break;
         }
+        $item_path = wp_normalize_path($item->getPathname());
+        $is_link = $item->isLink();
+        if ($is_link && AI_Bridge_Paths::real_allowed($item->getPathname()) === null) {
+            continue;
+        }
+        try {
+            $size = $item->isFile() ? $item->getSize() : null;
+            $mtime = $item->getMTime();
+        } catch (RuntimeException $e) {
+            continue;
+        }
         $entries[] = [
-            'path' => wp_normalize_path($item->getPathname()),
+            'path' => $item_path,
             'type' => $item->isDir() ? 'dir' : 'file',
-            'size' => $item->isFile() ? $item->getSize() : null,
-            'modified' => gmdate('c', $item->getMTime()),
+            'size' => $size,
+            'modified' => gmdate('c', $mtime),
         ];
     }
     return ['entries' => $entries, 'truncated' => $truncated];
@@ -230,23 +254,33 @@ function ai_bridge_file_search($args)
 
     $matches = [];
     $complete = true;
-    foreach (new RecursiveIteratorIterator($filter) as $file) {
+    $iterator = new RecursiveIteratorIterator($filter, RecursiveIteratorIterator::LEAVES_ONLY, RecursiveIteratorIterator::CATCH_GET_CHILD);
+    foreach ($iterator as $file) {
         if (microtime(true) > $deadline || count($matches) >= $limit) {
             $complete = false;
             break;
         }
-        if (!$file->isFile() || $file->getSize() > 2 * MB_IN_BYTES) {
+        $raw_name = $file->getPathname();
+        $real = AI_Bridge_Paths::real_allowed($raw_name);
+        if ($real === null) {
             continue;
         }
-        $name = wp_normalize_path($file->getPathname());
+        try {
+            if (!$file->isFile() || $file->getSize() > 2 * MB_IN_BYTES) {
+                continue;
+            }
+        } catch (RuntimeException $e) {
+            continue;
+        }
+        $name = wp_normalize_path($raw_name);
         if ($extensions && !in_array(strtolower($file->getExtension()), $extensions, true)) {
             continue;
         }
-        if (AI_Bridge_Backup::is_backup_path($name) || (!$can_read_secrets && AI_Bridge_Paths::is_secret($name))) {
+        if (AI_Bridge_Backup::is_backup_path($real) || (!$can_read_secrets && (AI_Bridge_Paths::is_secret($real) || AI_Bridge_Paths::is_secret($name)))) {
             continue;
         }
 
-        $handle = @fopen($name, 'r');
+        $handle = @fopen($real, 'r');
         if (!$handle) {
             continue;
         }
@@ -291,6 +325,12 @@ function ai_bridge_file_write($args)
         return AI_Bridge_Htaccess::apply($path, $content);
     }
 
+    $is_php = (bool) preg_match('/\.(php|phtml)$/i', $path);
+    $verify_php = $is_php && (!array_key_exists('verify_php', $args) || !empty($args['verify_php']));
+    if ($verify_php) {
+        return ai_bridge_apply_php_with_rollback($path, $content);
+    }
+
     $backup = AI_Bridge_Backup::save($path);
     if (is_wp_error($backup)) {
         return $backup;
@@ -300,6 +340,55 @@ function ai_bridge_file_write($args)
         return $written;
     }
     return ['path' => $path, 'bytes' => strlen($content), 'backup_id' => $backup];
+}
+
+/**
+ * Writes a PHP file and automatically rolls back if the home page or MCP route regresses.
+ *
+ * @return array|WP_Error
+ */
+function ai_bridge_apply_php_with_rollback($path, $content)
+{
+    $original = is_file($path) ? file_get_contents($path) : null;
+    if ($original === false) {
+        return new WP_Error('read_failed', 'Could not read: ' . $path);
+    }
+
+    $can_probe = class_exists('AI_Bridge_Htaccess') && function_exists('wp_remote_get');
+    $before = $can_probe ? AI_Bridge_Htaccess::probe() : [];
+
+    $backup = AI_Bridge_Backup::save($path);
+    if (is_wp_error($backup)) {
+        return $backup;
+    }
+    $written = ai_bridge_atomic_write($path, $content);
+    if (is_wp_error($written)) {
+        return $written;
+    }
+
+    $result = ['path' => $path, 'bytes' => strlen($content), 'backup_id' => $backup];
+    if (!$can_probe) {
+        return $result;
+    }
+
+    $after = AI_Bridge_Htaccess::probe();
+    $broken = AI_Bridge_Htaccess::regressions($before, $after);
+    if ($broken) {
+        $undone = $original === null ? @unlink($path) : ai_bridge_atomic_write($path, $original);
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($path, true);
+        }
+        if ($undone !== true) {
+            return new WP_Error('php_rollback_failed', sprintf('The PHP change broke %s and could not be undone. Restore backup %s by FTP or the hosting file manager.', implode(', ', $broken), (string) $backup));
+        }
+        return new WP_Error('php_rolled_back', sprintf('The PHP change broke %s, so the previous file was put back. Status before: %s. After: %s.', implode(', ', $broken), wp_json_encode($before), wp_json_encode($after)));
+    }
+
+    $result['verified'] = ($before['home'] ?? 0) > 0 && ($after['home'] ?? 0) > 0;
+    if (!$result['verified']) {
+        $result['warning'] = 'The site could not call itself, so this PHP change was not runtime-tested. Check the site now.';
+    }
+    return $result;
 }
 
 function ai_bridge_file_edit($args)
@@ -312,7 +401,16 @@ function ai_bridge_file_edit($args)
         return new WP_Error('not_found', 'File not found: ' . $path);
     }
 
-    $content = (string) file_get_contents($path);
+    $size = filesize($path);
+    $max = (int) apply_filters('ai_bridge_max_read_bytes', 5 * MB_IN_BYTES);
+    if ($size !== false && $size > $max) {
+        return new WP_Error('file_too_large', sprintf('File is %d bytes; the limit is %d.', $size, $max));
+    }
+
+    $content = file_get_contents($path);
+    if ($content === false) {
+        return new WP_Error('read_failed', 'Could not read: ' . $path);
+    }
     $count = substr_count($content, (string) $args['old_text']);
     if ($count === 0) {
         return new WP_Error('text_not_found', 'old_text was not found in the file.');
@@ -329,6 +427,13 @@ function ai_bridge_file_edit($args)
 
     if (AI_Bridge_Htaccess::is_htaccess($path)) {
         $applied = AI_Bridge_Htaccess::apply($path, $updated);
+        return is_wp_error($applied) ? $applied : ['replacements' => $count] + $applied;
+    }
+
+    $is_php = (bool) preg_match('/\.(php|phtml)$/i', $path);
+    $verify_php = $is_php && (!array_key_exists('verify_php', $args) || !empty($args['verify_php']));
+    if ($verify_php) {
+        $applied = ai_bridge_apply_php_with_rollback($path, $updated);
         return is_wp_error($applied) ? $applied : ['replacements' => $count] + $applied;
     }
 
@@ -496,4 +601,68 @@ function ai_bridge_htaccess_write($args)
     }
     $applied = AI_Bridge_Htaccess::apply($path, $updated);
     return is_wp_error($applied) ? $applied : ['changed' => true] + $applied;
+}
+
+function ai_bridge_debug_log_read($args)
+{
+    $candidate = (defined('WP_DEBUG_LOG') && is_string(WP_DEBUG_LOG) && WP_DEBUG_LOG !== '')
+        ? WP_DEBUG_LOG
+        : WP_CONTENT_DIR . '/debug.log';
+    $path = ai_bridge_readable_path($candidate);
+    if (is_wp_error($path)) {
+        return $path;
+    }
+    if (!is_file($path)) {
+        return ['path' => $path, 'exists' => false, 'size' => 0, 'lines' => []];
+    }
+
+    $want = max(1, min(1000, (int) ($args['lines'] ?? 100)));
+    $search = (string) ($args['search'] ?? '');
+    $size = (int) filesize($path);
+    $handle = @fopen($path, 'rb');
+    if (!$handle) {
+        return new WP_Error('read_failed', 'Could not open debug log: ' . $path);
+    }
+
+    // Read backwards in 16 KB chunks so huge debug.log files stay fast and low-memory.
+    $chunk_size = 16384;
+    $pos = $size;
+    $buffer = '';
+    $max_scan = 2 * MB_IN_BYTES;
+    $scanned = 0;
+    while ($pos > 0 && $scanned < $max_scan) {
+        $read = min($chunk_size, $pos);
+        $pos -= $read;
+        fseek($handle, $pos);
+        $data = (string) fread($handle, $read);
+        $buffer = $data . $buffer;
+        $scanned += $read;
+        if (substr_count($buffer, "\n") >= $want + 2) {
+            break;
+        }
+    }
+    fclose($handle);
+
+    $trimmed = rtrim($buffer, "\r\n");
+    if ($trimmed === '') {
+        return ['path' => $path, 'exists' => true, 'size' => $size, 'returned' => 0, 'lines' => []];
+    }
+    $all_lines = preg_split('/\r?\n/', $trimmed);
+    if ($pos > 0 && count($all_lines) > $want) {
+        // Drop the potentially partial first line from the chunk boundary.
+        array_shift($all_lines);
+    }
+    $lines = array_slice($all_lines, -$want);
+    if ($search !== '') {
+        $lines = array_values(array_filter($lines, static function ($line) use ($search) {
+            return stripos($line, $search) !== false;
+        }));
+    }
+    return [
+        'path' => $path,
+        'exists' => true,
+        'size' => $size,
+        'returned' => count($lines),
+        'lines' => $lines,
+    ];
 }

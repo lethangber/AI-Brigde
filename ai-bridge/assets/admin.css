@@ -112,7 +112,22 @@
   background: var(--aib-amber-tint);
 }
 .aib-notice.is-error { border-color: var(--aib-red); background: var(--aib-red-tint); }
+.aib-notice.is-ok { border-color: var(--aib-green); background: var(--aib-green-tint); }
 .aib-notice p { margin: 0; }
+
+.aib-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin: 0 0 12px;
+}
+.aib-toolbar form { margin: 0; }
+.aib-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.aib-pagination { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.aib-actions-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.aib-actions-inline form { margin: 0; }
 
 /* Connect wizard */
 .aib-connect select#aib-tools { display: block; width: 100%; max-width: 440px; min-height: 40px; font-size: 14px; }

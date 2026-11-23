@@ -75,11 +75,75 @@ class AI_Bridge_Logger
         }
     }
 
-    public static function recent($limit = 100)
+    public static function log_event($tool, $status, $message, array $arguments = [])
+    {
+        global $wpdb;
+        $context = AI_Bridge_Auth::context();
+        $wpdb->insert(self::table(), [
+            'created_at' => gmdate('Y-m-d H:i:s'),
+            'connection' => $context ? (string) $context['label'] : 'anonymous',
+            'user_id' => $context ? (int) $context['user_id'] : 0,
+            'ip' => isset($_SERVER['REMOTE_ADDR']) ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45) : '',
+            'tool' => substr((string) $tool, 0, 64),
+            'arguments' => wp_json_encode(self::summarize($arguments)),
+            'status' => substr((string) $status, 0, 16),
+            'message' => substr((string) $message, 0, 2000),
+            'duration_ms' => 0,
+        ]);
+        return (int) $wpdb->insert_id;
+    }
+
+    private static function build_where(array $filters, array &$params)
+    {
+        $clauses = [];
+        if (!empty($filters['tool'])) {
+            $clauses[] = 'tool = %s';
+            $params[] = (string) $filters['tool'];
+        }
+        if (!empty($filters['status'])) {
+            $clauses[] = 'status = %s';
+            $params[] = (string) $filters['status'];
+        }
+        if (!empty($filters['connection'])) {
+            $clauses[] = 'connection LIKE %s';
+            $params[] = '%' . $GLOBALS['wpdb']->esc_like((string) $filters['connection']) . '%';
+        }
+        return $clauses ? ' WHERE ' . implode(' AND ', $clauses) : '';
+    }
+
+    public static function recent($limit = 100, $offset = 0, array $filters = [])
     {
         global $wpdb;
         $table = self::table();
-        return $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table} ORDER BY id DESC LIMIT %d", $limit));
+        $params = [];
+        $where = self::build_where($filters, $params);
+        $params[] = max(1, (int) $limit);
+        $params[] = max(0, (int) $offset);
+        return $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table}{$where} ORDER BY id DESC LIMIT %d OFFSET %d", ...$params));
+    }
+
+    public static function count_filtered(array $filters = [])
+    {
+        global $wpdb;
+        $table = self::table();
+        $params = [];
+        $where = self::build_where($filters, $params);
+        $sql = "SELECT COUNT(*) FROM {$table}{$where}";
+        return (int) ($params ? $wpdb->get_var($wpdb->prepare($sql, ...$params)) : $wpdb->get_var($sql));
+    }
+
+    public static function distinct_tools()
+    {
+        global $wpdb;
+        $table = self::table();
+        return $wpdb->get_col("SELECT DISTINCT tool FROM {$table} ORDER BY tool ASC") ?: [];
+    }
+
+    public static function clear()
+    {
+        global $wpdb;
+        $table = self::table();
+        return $wpdb->query("DELETE FROM {$table}") !== false;
     }
 
     /**

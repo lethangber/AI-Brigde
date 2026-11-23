@@ -43,6 +43,13 @@ class AI_Bridge_Connect
             'enabled' => AI_Bridge_Auth::is_enabled(),
             'secure' => AI_Bridge_Auth::transport_is_secure(),
             'publicHttps' => is_ssl() && !preg_match('/(^localhost$|\.(localhost|test|local)$|^127\.)/', (string) wp_parse_url(home_url(), PHP_URL_HOST)),
+            'i18n' => [
+                'checking' => __('Checking…', 'ai-bridge'),
+                'connected' => __('Connected. The server accepted your credential.', 'ai-bridge'),
+                'connectedAlt' => __('Connected via X-AI-Bridge-Token. Your host strips the Authorization header — configuration below has been switched to X-AI-Bridge-Token.', 'ai-bridge'),
+                'copied' => __('Copied', 'ai-bridge'),
+                'selected' => __('Text selected — press Ctrl+C / Cmd+C', 'ai-bridge'),
+            ],
         ];
         $post_url = admin_url('admin-post.php');
         $app_passwords_ok = function_exists('wp_is_application_passwords_available_for_user') && wp_is_application_passwords_available_for_user(wp_get_current_user());
@@ -110,6 +117,7 @@ class AI_Bridge_Connect
                 <p id="aib-once" hidden><strong><?php esc_html_e('Copy this now. The secret will not be shown again.', 'ai-bridge'); ?></strong></p>
                 <p id="aib-intro"></p>
                 <p id="aib-test-box" hidden><button type="button" class="button" id="aib-test"><?php esc_html_e('Test connection', 'ai-bridge'); ?></button> <span id="aib-test-result" role="status" aria-live="polite"></span></p>
+                <p id="aib-alt-header-box" hidden><label><input type="checkbox" id="aib-alt-header"> <?php esc_html_e('Use X-AI-Bridge-Token header (for hosts that strip Authorization)', 'ai-bridge'); ?></label></p>
                 <div id="aib-prompt-box" hidden>
                     <h3><?php esc_html_e('Paste into your AI app', 'ai-bridge'); ?></h3>
                     <p id="aib-prompt-warning" hidden><?php esc_html_e('This prompt shares the secret with your AI agent and its provider. To keep it private, use the manual configuration below.', 'ai-bridge'); ?></p>
@@ -125,8 +133,16 @@ class AI_Bridge_Connect
             </div>
         </div>
         </div>
-        <script>window.AIB_CONNECT = <?php echo wp_json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES); ?>;</script>
-        <script src="<?php echo esc_url(plugins_url('assets/connect.js', AI_BRIDGE_DIR . 'ai-bridge.php') . '?ver=' . AI_BRIDGE_VERSION); ?>"></script>
         <?php
+        $inline = 'window.AIB_CONNECT = ' . wp_json_encode($data, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_SLASHES) . ';';
+        if (function_exists('wp_enqueue_script') && function_exists('wp_add_inline_script') && function_exists('wp_script_is') && wp_script_is('ai-bridge-connect', 'registered')) {
+            wp_add_inline_script('ai-bridge-connect', $inline, 'before');
+            wp_enqueue_script('ai-bridge-connect');
+        } else {
+            ?>
+            <script><?php echo $inline; // phpcs:ignore WordPress.Security.EscapeOutput -- JSON encoded with HEX flags for isolated fixture rendering. ?></script>
+            <script src="<?php echo esc_url(plugins_url('assets/connect.js', AI_BRIDGE_DIR . 'ai-bridge.php') . '?ver=' . AI_BRIDGE_VERSION); ?>"></script>
+            <?php
+        }
     }
 }

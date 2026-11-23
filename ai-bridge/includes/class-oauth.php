@@ -14,6 +14,8 @@ class AI_Bridge_OAuth
 {
     const MAX_CLIENTS = 200;
     const REGISTRATIONS_PER_HOUR = 30;
+    const TOKEN_REQUESTS_PER_WINDOW = 60;
+    const TOKEN_WINDOW_SECONDS = 600;
     const CODE_TTL = 600;
     const ACCESS_TTL = HOUR_IN_SECONDS;
     const REFRESH_TTL = 30 * DAY_IN_SECONDS;
@@ -100,16 +102,32 @@ class AI_Bridge_OAuth
         }
 
         $path = (string) wp_parse_url((string) ($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH);
-        if (strpos($path, '/.well-known/oauth-authorization-server') !== false) {
+        $base = rtrim((string) wp_parse_url(home_url('/'), PHP_URL_PATH), '/');
+        $prefix = $base !== '' ? '(?:' . preg_quote($base, '#') . ')?' : '';
+        if (preg_match('#^' . $prefix . '/\.well-known/oauth-authorization-server(?:/.*)?$#', $path)) {
             self::send_well_known(self::server_metadata());
         }
-        if (strpos($path, '/.well-known/oauth-protected-resource') !== false) {
+        if (preg_match('#^' . $prefix . '/\.well-known/oauth-protected-resource(?:/.*)?$#', $path)) {
             self::send_well_known(self::resource_metadata());
         }
     }
 
     private static function send_well_known(array $document)
     {
+        $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+        if ($method === 'OPTIONS') {
+            status_header(204);
+            header('Access-Control-Allow-Origin: *');
+            header('Access-Control-Allow-Methods: GET, OPTIONS');
+            header('Access-Control-Allow-Headers: Content-Type, Authorization, MCP-Protocol-Version');
+            header('Cache-Control: no-store');
+            exit;
+        }
+        if ($method !== 'GET' && $method !== 'HEAD') {
+            status_header(405);
+            header('Allow: GET, OPTIONS');
+            exit;
+        }
         if (!self::is_available()) {
             status_header(404);
             exit;
@@ -118,7 +136,9 @@ class AI_Bridge_OAuth
         header('Content-Type: application/json');
         header('Access-Control-Allow-Origin: *');
         header('Cache-Control: no-store');
-        echo wp_json_encode($document, JSON_UNESCAPED_SLASHES);
+        if ($method !== 'HEAD') {
+            echo wp_json_encode($document, JSON_UNESCAPED_SLASHES);
+        }
         exit;
     }
 
@@ -202,11 +222,13 @@ class AI_Bridge_OAuth
             return true;
         }
         $parts = wp_parse_url($uri);
-        if (!is_array($parts) || ($parts['scheme'] ?? '') !== 'http' || !self::is_loopback($parts['host'] ?? '')) {
+        if (!is_array($parts) || strtolower((string) ($parts['scheme'] ?? '')) !== 'http' || !self::is_loopback($parts['host'] ?? '')) {
             return false;
         }
         $strip = static function ($candidate) {
-            return preg_replace('#^(http://[^/:?]+|http://\[[^\]]+\]):\d+#', '$1', $candidate);
+            return preg_replace_callback('#^(http://[^/:?]+|http://\[[^\]]+\])(?::\d+)?#i', static function ($match) {
+                return strtolower($match[1]);
+            }, $candidate);
         };
         return in_array($strip($uri), array_map($strip, $registered), true);
     }
@@ -255,7 +277,7 @@ class AI_Bridge_OAuth
             // Rebuild from the configured site URL, preserving the OAuth request across login.
             $args = [];
             foreach (['client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'resource', 'scope'] as $key) {
-                $args[$key] = $param($key);
+                $args[$key] = rawurlencode($param($key));
             }
             $here = add_query_arg($args, self::authorize_url());
             wp_safe_redirect(wp_login_url($here));
@@ -374,6 +396,17 @@ code{word-break:break-all}
         if (!self::is_available()) {
             return self::token_error('temporarily_unavailable', 'AI Bridge is turned off.', 503);
         }
+        if (function_exists('get_transient') && function_exists('set_transient')) {
+            $limit = function_exists('apply_filters') ? (int) apply_filters('ai_bridge_token_rate_limit', self::TOKEN_REQUESTS_PER_WINDOW) : self::TOKEN_REQUESTS_PER_WINDOW;
+            if ($limit > 0) {
+                $ip_key = 'ai_bridge_tok_' . md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+                $count = (int) get_transient($ip_key);
+                if ($count >= $limit) {
+                    return self::token_error('too_many_requests', 'Too many token requests. Try again later.', 429);
+                }
+                set_transient($ip_key, $count + 1, self::TOKEN_WINDOW_SECONDS);
+            }
+        }
         switch ($request->get_param('grant_type')) {
             case 'authorization_code':
                 return self::exchange_code($request);
@@ -417,7 +450,7 @@ code{word-break:break-all}
         $client = AI_Bridge_Store::client($stored['client_id']);
         $tokens = self::new_token_pair();
 
-        AI_Bridge_Store::insert_credential([
+        $saved = AI_Bridge_Store::insert_credential([
             'kind' => 'oauth',
             'label' => $client['name'] ?? 'MCP client',
             'scope' => $stored['scope'],
@@ -428,6 +461,9 @@ code{word-break:break-all}
             'expires' => time() + self::ACCESS_TTL,
             'refresh_expires' => time() + self::REFRESH_TTL,
         ]);
+        if ($saved === false) {
+            return self::token_error('server_error', 'Could not store the OAuth credential.', 500);
+        }
 
         return self::token_response($tokens, $stored['scope']);
     }

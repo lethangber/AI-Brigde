@@ -62,7 +62,7 @@ check($GLOBALS['actions'][0] === ['litespeed_purge_url', ['https://example.test/
 $html = '<!doctype html><html><head><title> Xin chào  Đức </title>'
     . '<meta name="Description" content="Mô tả"><meta name="robots" content="index,follow">'
     . '<link rel="canonical" href="/b/"><link rel="alternate" hreflang="de" href="https://example.test/de/b/">'
-    . '<meta property="og:title" content="OG"><script type="application/ld+json">{"@graph":[{"@type":"Article"},{"@type":"BreadcrumbList"}]}</script>'
+    . '<meta property="og:title" content="OG"><script type="application/ld+json; charset=UTF-8">{"@graph":[{"@type":["Article","NewsArticle"]},{"@type":"BreadcrumbList"}]}</script>'
     . '</head><body><h1>Tiêu đề</h1><img src="a.png"><img src="b.png" alt=""><a href="/x">x</a><a href="https://other.test/">o</a><a href="#top">t</a><a href="mailto:a@b.c">m</a></body></html>';
 $GLOBALS['pages'] = [
     'https://example.test/a' => ['status' => 301, 'headers' => ['location' => '/b/']],
@@ -75,7 +75,7 @@ $page = ai_bridge_page_check(['url' => '/a']);
 check($page['status'] === 200 && $page['final_url'] === 'https://example.test/b/' && $page['redirects'] === [['url' => 'https://example.test/a', 'status' => 301, 'location' => 'https://example.test/b/']], 'Redirects are followed and recorded');
 check($page['title'] === 'Xin chào Đức' && $page['description'] === 'Mô tả' && $page['h1'] === ['Tiêu đề'], 'UTF-8 title, description and H1 are read');
 check($page['canonical'] === 'https://example.test/b/' && $page['canonical_is_self'] === true && $page['noindex'] === false, 'A relative canonical is resolved and matches the page');
-check($page['hreflang'] === [['lang' => 'de', 'href' => 'https://example.test/de/b/']] && $page['open_graph'] === ['title' => 'OG'] && $page['json_ld_types'] === ['Article', 'BreadcrumbList'], 'hreflang, Open Graph and JSON-LD types are read');
+check($page['hreflang'] === [['lang' => 'de', 'href' => 'https://example.test/de/b/']] && $page['open_graph'] === ['title' => 'OG'] && $page['json_ld_types'] === ['Article', 'NewsArticle', 'BreadcrumbList'], 'hreflang, Open Graph and multi-type JSON-LD types are read');
 check($page['images_without_alt'] === 1 && $page['links'] === ['internal' => 1, 'external' => 1] && $page['headers']['x-litespeed-cache'] === 'hit', 'Images, links and cache headers are counted');
 check(strpos($GLOBALS['fetched'][0][1], 'Chrome') !== false, 'A browser user agent is the default');
 

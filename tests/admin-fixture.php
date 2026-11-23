@@ -4,10 +4,20 @@
 define('ABSPATH', __DIR__);
 define('MINUTE_IN_SECONDS', 60);
 define('DAY_IN_SECONDS', 86400);
-define('AI_BRIDGE_VERSION', '1.3.0');
+define('AI_BRIDGE_VERSION', '1.4.0');
 define('AI_BRIDGE_DIR', dirname(__DIR__) . '/ai-bridge/');
 $tab = $argv[1] ?? 'connect';
 $now = time();
+
+class AI_Bridge_Backup {
+    const RETENTION_DAYS = 14;
+    public static function list_all($filter = '', $limit = 50) {
+        return [['id' => '20261123-091500-a1b2c3d4', 'path' => '/var/www/html/wp-content/themes/x/functions.php', 'time' => time() - 600, 'size' => 4210]];
+    }
+    public static function list_exports($limit = 50) {
+        return [['id' => 'db-20261123-091000-deadbeef', 'file' => '/var/www/html/wp-content/ai-bridge-backups-x/db-20261123-091000-deadbeef.sql.bak', 'time' => time() - 900, 'size' => 128400]];
+    }
+}
 
 class AI_Bridge_Server { public static function url() { return 'https://example.test/wp-json/ai-bridge/v1/mcp'; } }
 class AI_Bridge_Auth {
@@ -56,6 +66,10 @@ function delete_transient($key) {}
 function get_option($key) { return ['ai_bridge_share_abilities' => '1', 'date_format' => 'j. F Y'][$key] ?? false; }
 function wp_unslash($s) { return $s; }
 function sanitize_key($s) { return preg_replace('/[^a-z0-9_\-]/', '', strtolower($s)); }
+function sanitize_text_field($s) { return trim(strip_tags((string) $s)); }
+function is_wp_error($thing) { return false; }
+function get_userdata($id) { return (object) ['ID' => $id, 'user_login' => 'admin']; }
+function size_format($bytes) { return round($bytes / 1024, 1) . ' KB'; }
 function home_url() { return 'https://example.test'; }
 function wp_parse_url($s, $component = -1) { return parse_url($s, $component); }
 function is_ssl() { return true; }

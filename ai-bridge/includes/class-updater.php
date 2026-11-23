@@ -14,6 +14,10 @@ class AI_Bridge_Updater
 {
     const REPOSITORY = 'lethangber/AI-Brigde';
     const ASSET = 'ai-bridge.zip';
+    const CHECKSUM_ASSET = 'ai-bridge.zip.sha256';
+    const REQUIRES_WP = '5.7';
+    const REQUIRES_PHP = '7.4';
+    const TESTED_WP = '6.9';
     const CACHE_KEY = 'ai_bridge_latest_release';
     const CACHE_TTL = 6 * HOUR_IN_SECONDS;
     const FAILURE_TTL = HOUR_IN_SECONDS;
@@ -22,6 +26,7 @@ class AI_Bridge_Updater
     {
         add_filter('pre_set_site_transient_update_plugins', [self::class, 'inject_update']);
         add_filter('plugins_api', [self::class, 'plugin_information'], 10, 3);
+        add_filter('upgrader_pre_download', [self::class, 'verify_download'], 10, 3);
         add_action('upgrader_process_complete', [self::class, 'clear_cache']);
     }
 
@@ -71,18 +76,67 @@ class AI_Bridge_Updater
         }
 
         $prefix = 'https://github.com/' . self::REPOSITORY . '/releases/download/';
+        $package_url = '';
+        $checksum_url = '';
         foreach ($body['assets'] as $asset) {
             $url = (string) ($asset['browser_download_url'] ?? '');
-            if (($asset['name'] ?? '') === self::ASSET && strpos($url, $prefix) === 0) {
-                return [
-                    'version' => $version,
-                    'package' => $url,
-                    'url' => (string) ($body['html_url'] ?? 'https://github.com/' . self::REPOSITORY),
-                    'notes' => (string) ($body['body'] ?? ''),
-                ];
+            if (strpos($url, $prefix) !== 0) {
+                continue;
+            }
+            if (($asset['name'] ?? '') === self::ASSET) {
+                $package_url = $url;
+            } elseif (($asset['name'] ?? '') === self::CHECKSUM_ASSET) {
+                $checksum_url = $url;
             }
         }
+        if ($package_url !== '') {
+            return [
+                'version' => $version,
+                'package' => $package_url,
+                'checksum_url' => $checksum_url,
+                'url' => (string) ($body['html_url'] ?? 'https://github.com/' . self::REPOSITORY),
+                'notes' => (string) ($body['body'] ?? ''),
+            ];
+        }
         return null;
+    }
+
+    /**
+     * Verifies the downloaded ZIP against ai-bridge.zip.sha256 when published alongside the release.
+     */
+    public static function verify_download($reply, $package, $upgrader)
+    {
+        $prefix = 'https://github.com/' . self::REPOSITORY . '/releases/download/';
+        if ($reply !== false || !is_string($package) || strpos($package, $prefix) !== 0) {
+            return $reply;
+        }
+        $release = self::latest();
+        if (!$release || ($release['package'] ?? '') !== $package || empty($release['checksum_url'])) {
+            return $reply;
+        }
+
+        $checksum_response = wp_remote_get($release['checksum_url'], [
+            'timeout' => 15,
+            'headers' => ['User-Agent' => 'AI-Bridge/' . AI_BRIDGE_VERSION],
+        ]);
+        if (is_wp_error($checksum_response) || wp_remote_retrieve_response_code($checksum_response) !== 200) {
+            return new WP_Error('checksum_fetch_failed', 'Could not download the SHA-256 checksum for AI Bridge.');
+        }
+        if (!preg_match('/\b([0-9a-f]{64})\b/i', (string) wp_remote_retrieve_body($checksum_response), $match)) {
+            return new WP_Error('checksum_invalid', 'The published SHA-256 checksum file is malformed.');
+        }
+        $expected = strtolower($match[1]);
+
+        $tmp = download_url($package, 300);
+        if (is_wp_error($tmp)) {
+            return $tmp;
+        }
+        $actual = strtolower((string) hash_file('sha256', $tmp));
+        if (!hash_equals($expected, $actual)) {
+            @unlink($tmp);
+            return new WP_Error('checksum_mismatch', 'AI Bridge package SHA-256 checksum verification failed.');
+        }
+        return $tmp;
     }
 
     public static function inject_update($transient)
@@ -103,6 +157,9 @@ class AI_Bridge_Updater
             'new_version' => $release['version'],
             'url' => $release['url'],
             'package' => $release['package'],
+            'requires' => self::REQUIRES_WP,
+            'requires_php' => self::REQUIRES_PHP,
+            'tested' => self::TESTED_WP,
         ];
         // An entry in no_update is what makes WordPress offer the auto-update toggle for this plugin.
         if (version_compare($release['version'], AI_BRIDGE_VERSION, '>')) {
@@ -126,6 +183,9 @@ class AI_Bridge_Updater
             'name' => 'AI Bridge',
             'slug' => 'ai-bridge',
             'version' => $release['version'],
+            'requires' => self::REQUIRES_WP,
+            'requires_php' => self::REQUIRES_PHP,
+            'tested' => self::TESTED_WP,
             'homepage' => $release['url'],
             'download_link' => $release['package'],
             'sections' => ['changelog' => nl2br(esc_html($release['notes']))],

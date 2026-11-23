@@ -4,25 +4,48 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
 
-global $wpdb;
+function ai_bridge_uninstall_site()
+{
+    global $wpdb;
 
-$ai_bridge_key = get_option('ai_bridge_backup_key');
-if ($ai_bridge_key) {
-    // Backups can hold wp-config.php and database dumps, so they must not outlive the plugin.
-    $ai_bridge_dir = WP_CONTENT_DIR . '/ai-bridge-backups-' . $ai_bridge_key;
-    if (is_dir($ai_bridge_dir)) {
-        foreach (array_diff(scandir($ai_bridge_dir), ['.', '..']) as $ai_bridge_file) {
-            @unlink($ai_bridge_dir . '/' . $ai_bridge_file);
+    $backup_dir = '';
+    $custom_dir = defined('AI_BRIDGE_BACKUP_DIR') && AI_BRIDGE_BACKUP_DIR;
+    if ($custom_dir) {
+        $backup_dir = rtrim((string) AI_BRIDGE_BACKUP_DIR, '/\\');
+    } else {
+        $key = get_option('ai_bridge_backup_key');
+        if ($key) {
+            // Backups can hold wp-config.php and database dumps, so they must not outlive the plugin.
+            $backup_dir = WP_CONTENT_DIR . '/ai-bridge-backups-' . $key;
         }
-        @rmdir($ai_bridge_dir);
     }
+    if ($backup_dir !== '' && is_dir($backup_dir)) {
+        foreach (array_diff(scandir($backup_dir) ?: [], ['.', '..']) as $file) {
+            // When using a custom folder, remove only AI Bridge backup files to avoid deleting unrelated files.
+            if ($custom_dir && !preg_match('/^(\d{8}-\d{6}-[0-9a-f]{8}\.(bak|json)|db-\d{8}-\d{6}-[0-9a-f]{8}\.sql\.bak(\.tmp)?|\.htaccess|index\.php)$/', $file)) {
+                continue;
+            }
+            @unlink($backup_dir . '/' . $file);
+        }
+        @rmdir($backup_dir);
+    }
+
+    foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities'] as $option) {
+        delete_option($option);
+    }
+
+    foreach (['ai_bridge_log', 'ai_bridge_credentials', 'ai_bridge_clients'] as $table) {
+        $wpdb->query('DROP TABLE IF EXISTS ' . $wpdb->prefix . $table);
+    }
+    wp_clear_scheduled_hook('ai_bridge_daily');
 }
 
-foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities'] as $ai_bridge_option) {
-    delete_option($ai_bridge_option);
+if (is_multisite() && function_exists('get_sites')) {
+    foreach (get_sites(['fields' => 'ids', 'number' => 0]) as $ai_bridge_blog_id) {
+        switch_to_blog((int) $ai_bridge_blog_id);
+        ai_bridge_uninstall_site();
+        restore_current_blog();
+    }
+} else {
+    ai_bridge_uninstall_site();
 }
-
-foreach (['ai_bridge_log', 'ai_bridge_credentials', 'ai_bridge_clients'] as $ai_bridge_table) {
-    $wpdb->query('DROP TABLE IF EXISTS ' . $wpdb->prefix . $ai_bridge_table);
-}
-wp_clear_scheduled_hook('ai_bridge_daily');

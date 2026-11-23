@@ -23,6 +23,20 @@ try {
   await page.locator('#aib-test').click();
   await page.getByText(/Connection refused \(HTTP 401\)/).waitFor();
   assert.equal(await page.locator('#aib-test').isEnabled(), true);
+  // Stripped Authorization header auto-detects X-AI-Bridge-Token and switches generated config.
+  await page.route('https://example.test/**', route => {
+    const alt = route.request().headers()['x-ai-bridge-token'];
+    if (alt === 'fixture-only') {
+      return route.fulfill({ json: { jsonrpc: '2.0', id: 'connection-test', result: {} }, headers: { 'access-control-allow-origin': '*' } });
+    }
+    return route.fulfill({ status: 401, json: { code: 'ai_bridge_unauthorized' }, headers: { 'access-control-allow-origin': '*' } });
+  });
+  await page.locator('#aib-test').click();
+  await page.getByText(/Connected via X-AI-Bridge-Token/).waitFor();
+  assert.equal(await page.locator('#aib-alt-header').isChecked(), true);
+  assert.match(await page.locator('#aib-snippet').innerText(), /"X-AI-Bridge-Token": "fixture-only"/);
+  await page.locator('#aib-alt-header').uncheck();
+  assert.match(await page.locator('#aib-snippet').innerText(), /"Authorization": "Bearer fixture-only"/);
   await page.locator('[data-method=oauth]').click();
   assert.doesNotMatch(await page.locator('#aib-snippet').innerText(), /fixture-only/);
   assert.doesNotMatch(await page.locator('#aib-prompt').innerText(), /fixture-only/);

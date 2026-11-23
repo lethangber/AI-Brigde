@@ -153,18 +153,55 @@ function ai_bridge_db_query($args)
         $wpdb->suppress_errors($suppress);
         return new WP_Error('sql_transaction_failed', 'Cannot start a read-only transaction; query was not executed.');
     }
-    $rows = $wpdb->get_results($sql, ARRAY_A);
-    $error = $wpdb->last_error;
-    if ($in_transaction) {
-        $wpdb->query('ROLLBACK');
+
+    $rows = [];
+    $truncated = false;
+    $total_rows = 0;
+    $error = '';
+
+    // Always ROLLBACK and restore error suppression even when mysqli throws (MYSQLI_REPORT_STRICT).
+    try {
+        // Stream unbuffered on mysqli so an unconstrained SELECT on a huge table cannot exhaust PHP memory.
+        $dbh = isset($wpdb->dbh) ? $wpdb->dbh : null;
+        if ($dbh instanceof mysqli) {
+            $result = @$dbh->query($sql, MYSQLI_USE_RESULT);
+            if ($result === false) {
+                $error = $dbh->error;
+            } elseif ($result instanceof mysqli_result) {
+                try {
+                    while (($row = $result->fetch_assoc()) !== null) {
+                        if (count($rows) < $limit) {
+                            $rows[] = $row;
+                        } else {
+                            $truncated = true;
+                            break;
+                        }
+                    }
+                } finally {
+                    $result->free();
+                }
+                $total_rows = count($rows);
+            }
+        } else {
+            $all = $wpdb->get_results($sql, ARRAY_A) ?: [];
+            $error = $wpdb->last_error;
+            $total_rows = count($all);
+            $truncated = $total_rows > $limit;
+            $rows = array_slice($all, 0, $limit);
+        }
+    } catch (Throwable $e) {
+        $error = $e->getMessage();
+    } finally {
+        if ($in_transaction) {
+            $wpdb->query('ROLLBACK');
+        }
+        $wpdb->suppress_errors($suppress);
     }
-    $wpdb->suppress_errors($suppress);
 
     if ($error !== '') {
         return new WP_Error('sql_error', $error);
     }
-    $rows = $rows ?: [];
-    return ['total_rows' => count($rows), 'truncated' => count($rows) > $limit, 'rows' => array_slice($rows, 0, $limit)];
+    return ['total_rows' => $total_rows, 'truncated' => $truncated, 'rows' => $rows];
 }
 
 function ai_bridge_db_execute($args)
@@ -211,32 +248,109 @@ function ai_bridge_db_export($args)
         $quoted[] = $known;
     }
 
+    if (function_exists('set_time_limit')) {
+        @set_time_limit(300);
+    }
+
     $file = $dir . '/db-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(4)) . '.sql.bak';
-    $handle = fopen($file, 'w');
+    $temp = $file . '.tmp';
+    $handle = fopen($temp, 'w');
     if (!$handle) {
         return new WP_Error('export_failed', 'Could not create: ' . $file);
     }
-    fwrite($handle, "SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n");
+    $write_line = static function ($line) use ($handle) {
+        if (fwrite($handle, $line) === false) {
+            throw new RuntimeException('Could not write to export file.');
+        }
+    };
 
     $total = 0;
-    foreach ($quoted as $table) {
-        $create = $wpdb->get_row("SHOW CREATE TABLE {$table}", ARRAY_N);
-        fwrite($handle, "\nDROP TABLE IF EXISTS {$table};\n" . $create[1] . ";\n");
-
-        $offset = 0;
-        do {
-            $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table} LIMIT %d OFFSET %d", 500, $offset), ARRAY_N);
-            foreach ($rows ?: [] as $row) {
-                $values = array_map(static function ($value) use ($wpdb) {
-                    return $value === null ? 'NULL' : "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
-                }, $row);
-                fwrite($handle, "INSERT INTO {$table} VALUES (" . implode(',', $values) . ");\n");
-                $total++;
+    try {
+        $write_line("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n");
+        foreach ($quoted as $table) {
+            $create = $wpdb->get_row("SHOW CREATE TABLE {$table}", ARRAY_N);
+            if ($wpdb->last_error !== '' || !$create || !isset($create[1])) {
+                throw new RuntimeException($wpdb->last_error ?: 'SHOW CREATE TABLE failed for ' . $table);
             }
-            $offset += 500;
-        } while ($rows && count($rows) === 500);
+            $write_line("\nDROP TABLE IF EXISTS {$table};\n" . $create[1] . ";\n");
+
+            // Use primary-key cursor pagination when a single integer PK exists to avoid O(N^2) OFFSET scans.
+            $pk_col = ai_bridge_db_single_int_pk($table);
+            if ($pk_col !== null) {
+                $pk_quoted = '`' . str_replace('`', '``', $pk_col) . '`';
+                $last_pk = null;
+                do {
+                    // $last_pk is validated as an integer string so BIGINT UNSIGNED values > PHP_INT_MAX stay exact.
+                    $sql = $last_pk === null
+                        ? $wpdb->prepare("SELECT * FROM {$table} ORDER BY {$pk_quoted} ASC LIMIT %d", 500)
+                        : $wpdb->prepare("SELECT * FROM {$table} WHERE {$pk_quoted} > {$last_pk} ORDER BY {$pk_quoted} ASC LIMIT %d", 500);
+                    $rows = $wpdb->get_results($sql, ARRAY_A);
+                    if ($wpdb->last_error !== '') {
+                        throw new RuntimeException($wpdb->last_error);
+                    }
+                    foreach ($rows ?: [] as $row) {
+                        $pk_val = (string) ($row[$pk_col] ?? '');
+                        if (!preg_match('/^-?\d+$/', $pk_val)) {
+                            throw new RuntimeException('Non-integer primary key value encountered in ' . $table);
+                        }
+                        $last_pk = $pk_val;
+                        $values = array_map(static function ($value) use ($wpdb) {
+                            return $value === null ? 'NULL' : "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
+                        }, array_values($row));
+                        $write_line("INSERT INTO {$table} VALUES (" . implode(',', $values) . ");\n");
+                        $total++;
+                    }
+                } while ($rows && count($rows) === 500);
+            } else {
+                $offset = 0;
+                do {
+                    $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table} LIMIT %d OFFSET %d", 500, $offset), ARRAY_N);
+                    if ($wpdb->last_error !== '') {
+                        throw new RuntimeException($wpdb->last_error);
+                    }
+                    foreach ($rows ?: [] as $row) {
+                        $values = array_map(static function ($value) use ($wpdb) {
+                            return $value === null ? 'NULL' : "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
+                        }, $row);
+                        $write_line("INSERT INTO {$table} VALUES (" . implode(',', $values) . ");\n");
+                        $total++;
+                    }
+                    $offset += 500;
+                } while ($rows && count($rows) === 500);
+            }
+        }
+        $write_line("\nSET FOREIGN_KEY_CHECKS=1;\n");
+    } catch (Throwable $e) {
+        fclose($handle);
+        @unlink($temp);
+        return new WP_Error('export_failed', 'Database export failed: ' . $e->getMessage());
     }
     fclose($handle);
+    if (!@rename($temp, $file)) {
+        @unlink($temp);
+        return new WP_Error('export_failed', 'Could not finalize export file: ' . $file);
+    }
 
     return ['file' => wp_normalize_path($file), 'bytes' => filesize($file), 'rows' => $total, 'tables' => count($quoted)];
+}
+
+/**
+ * Returns the column name if the table has a single-column integer PRIMARY KEY, otherwise null.
+ */
+function ai_bridge_db_single_int_pk($quoted_table)
+{
+    global $wpdb;
+    $indexes = $wpdb->get_results("SHOW INDEX FROM {$quoted_table} WHERE Key_name = 'PRIMARY'", ARRAY_A);
+    if (!is_array($indexes) || count($indexes) !== 1) {
+        return null;
+    }
+    $col_name = (string) ($indexes[0]['Column_name'] ?? '');
+    if ($col_name === '') {
+        return null;
+    }
+    $col = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM {$quoted_table} WHERE Field = %s", $col_name), ARRAY_A);
+    if (!is_array($col) || ($col['Field'] ?? '') !== $col_name || !preg_match('/^(tiny|small|medium|big)?int\b/i', (string) ($col['Type'] ?? ''))) {
+        return null;
+    }
+    return $col_name;
 }

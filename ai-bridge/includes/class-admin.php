@@ -10,16 +10,27 @@ if (!defined('ABSPATH')) {
 class AI_Bridge_Admin
 {
     const PAGE = 'ai-bridge';
-    const TABS = ['connect', 'connections', 'activity', 'settings'];
+    const TABS = ['connect', 'connections', 'activity', 'backups', 'settings'];
+    const LOG_PER_PAGE = 50;
 
     public static function init()
     {
-        add_action(is_multisite() ? 'network_admin_menu' : 'admin_menu', [self::class, 'menu']);
+        // Register on admin_menu for single sites and every multisite subsite so each site's
+        // credentials, endpoint and logs can be managed directly by a super admin.
+        add_action('admin_menu', [self::class, 'menu']);
+        if (is_multisite()) {
+            add_action('network_admin_menu', [self::class, 'menu']);
+        }
         add_action('admin_enqueue_scripts', [self::class, 'enqueue']);
         add_action('admin_post_ai_bridge_toggle', [self::class, 'handle_toggle']);
         add_action('admin_post_ai_bridge_create_token', [self::class, 'handle_create_token']);
         add_action('admin_post_ai_bridge_create_app_password', [self::class, 'handle_create_app_password']);
         add_action('admin_post_ai_bridge_revoke_token', [self::class, 'handle_revoke_token']);
+        add_action('admin_post_ai_bridge_revoke_all', [self::class, 'handle_revoke_all']);
+        add_action('admin_post_ai_bridge_clear_log', [self::class, 'handle_clear_log']);
+        add_action('admin_post_ai_bridge_export_log', [self::class, 'handle_export_log']);
+        add_action('admin_post_ai_bridge_restore_backup', [self::class, 'handle_restore_backup']);
+        add_action('admin_post_ai_bridge_delete_backup', [self::class, 'handle_delete_backup']);
         add_action('admin_post_ai_bridge_check_update', [self::class, 'handle_check_update']);
         add_action('admin_post_ai_bridge_auto_update', [self::class, 'handle_auto_update']);
         add_action('admin_post_ai_bridge_share_abilities', [self::class, 'handle_share_abilities']);
@@ -32,8 +43,28 @@ class AI_Bridge_Admin
 
     private static function page_url($tab = 'connect')
     {
-        $base = is_multisite() ? network_admin_url('admin.php') : admin_url('admin.php');
+        $base = (function_exists('is_network_admin') && is_network_admin()) ? network_admin_url('admin.php') : admin_url('admin.php');
         return add_query_arg(['page' => self::PAGE, 'tab' => $tab], $base);
+    }
+
+    private static function set_flash($type, $message)
+    {
+        if (function_exists('set_transient')) {
+            set_transient('ai_bridge_flash_' . get_current_user_id(), ['type' => $type, 'message' => (string) $message], MINUTE_IN_SECONDS);
+        }
+    }
+
+    private static function take_flash()
+    {
+        if (!function_exists('get_transient')) {
+            return null;
+        }
+        $key = 'ai_bridge_flash_' . get_current_user_id();
+        $flash = get_transient($key);
+        if ($flash !== false) {
+            delete_transient($key);
+        }
+        return is_array($flash) && isset($flash['type'], $flash['message']) ? $flash : null;
     }
 
     private static function current_tab()
@@ -60,7 +91,9 @@ class AI_Bridge_Admin
         if ($hook !== 'toplevel_page_' . self::PAGE) {
             return;
         }
-        wp_enqueue_style('ai-bridge-admin', plugins_url('assets/admin.css', AI_BRIDGE_DIR . 'ai-bridge.php'), [], AI_BRIDGE_VERSION);
+        $main = AI_BRIDGE_DIR . 'ai-bridge.php';
+        wp_enqueue_style('ai-bridge-admin', plugins_url('assets/admin.css', $main), [], AI_BRIDGE_VERSION);
+        wp_register_script('ai-bridge-connect', plugins_url('assets/connect.js', $main), [], AI_BRIDGE_VERSION, true);
     }
 
     public static function handle_toggle()
@@ -84,6 +117,9 @@ class AI_Bridge_Admin
             get_current_user_id(),
             $days > 0 ? time() + $days * DAY_IN_SECONDS : 0,
         );
+        if (is_wp_error($token)) {
+            wp_die(esc_html($token->get_error_message()), 'AI Bridge', ['response' => 500]);
+        }
 
         // Shown once, on the next page load, to the person who created it.
         AI_Bridge_Connect::store_secret('token', 'Bearer ' . $token);
@@ -148,6 +184,75 @@ class AI_Bridge_Admin
         exit;
     }
 
+    public static function handle_revoke_all()
+    {
+        self::guard('ai_bridge_revoke_all');
+        AI_Bridge_Auth::revoke_all();
+        self::set_flash('ok', __('All tokens and OAuth connections were revoked.', 'ai-bridge'));
+        wp_safe_redirect(self::page_url('connections'));
+        exit;
+    }
+
+    public static function handle_clear_log()
+    {
+        self::guard('ai_bridge_clear_log');
+        AI_Bridge_Logger::clear();
+        self::set_flash('ok', __('Activity log cleared.', 'ai-bridge'));
+        wp_safe_redirect(self::page_url('activity'));
+        exit;
+    }
+
+    public static function handle_export_log()
+    {
+        self::guard('ai_bridge_export_log');
+        $filters = self::read_log_filters($_POST);
+        $rows = AI_Bridge_Logger::recent(1000, 0, $filters);
+        nocache_headers();
+        header('Content-Type: application/json; charset=utf-8');
+        header('Content-Disposition: attachment; filename="ai-bridge-log-' . gmdate('Y-m-d') . '.json"');
+        echo wp_json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        exit;
+    }
+
+    public static function handle_restore_backup()
+    {
+        self::guard('ai_bridge_restore_backup');
+        $id = sanitize_text_field(wp_unslash($_POST['id'] ?? ''));
+        $result = AI_Bridge_Backup::restore($id);
+        if (is_wp_error($result)) {
+            self::set_flash('error', $result->get_error_message());
+        } else {
+            self::set_flash('ok', sprintf(__('Restored %s.', 'ai-bridge'), $result['restored']));
+        }
+        wp_safe_redirect(self::page_url('backups'));
+        exit;
+    }
+
+    public static function handle_delete_backup()
+    {
+        self::guard('ai_bridge_delete_backup');
+        $id = sanitize_text_field(wp_unslash($_POST['id'] ?? ''));
+        $result = AI_Bridge_Backup::delete($id);
+        if (is_wp_error($result)) {
+            self::set_flash('error', $result->get_error_message());
+        } else {
+            self::set_flash('ok', sprintf(__('Deleted backup %s.', 'ai-bridge'), $id));
+        }
+        wp_safe_redirect(self::page_url('backups'));
+        exit;
+    }
+
+    private static function read_log_filters(array $source)
+    {
+        $tool = isset($source['log_tool']) ? sanitize_text_field(wp_unslash($source['log_tool'])) : '';
+        $status = isset($source['log_status']) ? sanitize_key(wp_unslash($source['log_status'])) : '';
+        if (!in_array($status, ['ok', 'error', 'running'], true)) {
+            $status = '';
+        }
+        $connection = isset($source['log_connection']) ? sanitize_text_field(wp_unslash($source['log_connection'])) : '';
+        return array_filter(['tool' => $tool, 'status' => $status, 'connection' => $connection]);
+    }
+
     /**
      * A small form that posts one admin action.
      */
@@ -175,10 +280,12 @@ class AI_Bridge_Admin
         $enabled = AI_Bridge_Auth::is_enabled();
         $forced_off = defined('AI_BRIDGE_DISABLE') && AI_BRIDGE_DISABLE;
         $connections = AI_Bridge_Auth::all();
+        $flash = self::take_flash();
         $tabs = [
             'connect' => __('Connect an AI app', 'ai-bridge'),
             'connections' => __('Connections', 'ai-bridge'),
             'activity' => __('Activity', 'ai-bridge'),
+            'backups' => __('Backups', 'ai-bridge'),
             'settings' => __('Settings', 'ai-bridge'),
         ];
         ?>
@@ -195,6 +302,9 @@ class AI_Bridge_Admin
                     <?php endif; ?>
                 </div>
             </div>
+            <?php if ($flash) : ?>
+                <div class="aib-notice <?php echo $flash['type'] === 'error' ? 'is-error' : 'is-ok'; ?>" role="status"><p><?php echo esc_html($flash['message']); ?></p></div>
+            <?php endif; ?>
             <?php if ($forced_off) : ?>
                 <div class="aib-notice is-error"><p><?php esc_html_e('Turned off by the AI_BRIDGE_DISABLE constant in wp-config.php.', 'ai-bridge'); ?></p></div>
             <?php elseif (!$enabled) : ?>
@@ -223,6 +333,9 @@ class AI_Bridge_Admin
                 case 'activity':
                     self::render_log();
                     break;
+                case 'backups':
+                    self::render_backups();
+                    break;
                 case 'settings':
                     self::render_settings();
                     break;
@@ -230,7 +343,7 @@ class AI_Bridge_Admin
                     ?>
                     <div class="aib-card aib-endpoint">
                         <label for="aib-endpoint"><strong><?php esc_html_e('MCP endpoint', 'ai-bridge'); ?></strong></label>
-                        <input id="aib-endpoint" type="text" readonly value="<?php echo esc_attr(AI_Bridge_Server::url()); ?>" onfocus="this.select()">
+                        <input id="aib-endpoint" type="text" readonly value="<?php echo esc_attr(AI_Bridge_Server::url()); ?>">
                     </div>
                     <?php
                     AI_Bridge_Connect::render();
@@ -280,21 +393,31 @@ class AI_Bridge_Admin
             return;
         }
         ?>
-        <p class="description"><?php esc_html_e('Application Passwords are managed under Users → Profile.', 'ai-bridge'); ?></p>
+        <div class="aib-toolbar">
+            <p class="description"><?php esc_html_e('Application Passwords are managed under Users → Profile.', 'ai-bridge'); ?></p>
+            <?php self::action_form('ai_bridge_revoke_all', __('Revoke all', 'ai-bridge'), 'secondary'); ?>
+        </div>
         <table class="widefat striped">
             <thead><tr>
                 <th scope="col"><?php esc_html_e('Name', 'ai-bridge'); ?></th>
                 <th scope="col"><?php esc_html_e('Access', 'ai-bridge'); ?></th>
+                <th scope="col"><?php esc_html_e('Owner', 'ai-bridge'); ?></th>
                 <th scope="col"><?php esc_html_e('Last used', 'ai-bridge'); ?></th>
                 <th scope="col"><?php esc_html_e('Expires', 'ai-bridge'); ?></th>
                 <th scope="col"><span class="screen-reader-text"><?php esc_html_e('Actions', 'ai-bridge'); ?></span></th>
             </tr></thead>
             <tbody>
             <?php foreach ($tokens as $id => $row) : ?>
-                <?php $expires = (int) (($row['kind'] ?? '') === 'oauth' ? $row['refresh_expires'] : $row['expires']); ?>
+                <?php
+                $expires = (int) (($row['kind'] ?? '') === 'oauth' ? $row['refresh_expires'] : $row['expires']);
+                $owner_id = (int) ($row['user_id'] ?? 0);
+                $owner = ($owner_id > 0 && function_exists('get_userdata')) ? get_userdata($owner_id) : false;
+                $owner_name = $owner ? $owner->user_login : ($owner_id > 0 ? '#' . $owner_id : '—');
+                ?>
                 <tr>
                     <td><strong><?php echo esc_html($row['label']); ?></strong><br><small><?php echo ($row['kind'] ?? '') === 'oauth' ? esc_html__('OAuth sign-in', 'ai-bridge') : esc_html__('Access token', 'ai-bridge'); ?></small></td>
                     <td><?php echo self::scope_badge($row['scope']); // phpcs:ignore WordPress.Security.EscapeOutput -- escaped in scope_badge. ?></td>
+                    <td><?php echo esc_html($owner_name); ?></td>
                     <td><?php echo $row['last_used'] ? esc_html(sprintf(__('%s ago', 'ai-bridge'), human_time_diff($row['last_used']))) : '&mdash;'; ?></td>
                     <td>
                         <?php if (!$expires) : ?>
@@ -315,14 +438,64 @@ class AI_Bridge_Admin
 
     private static function render_log()
     {
-        $rows = AI_Bridge_Logger::recent();
+        $filters = self::read_log_filters($_GET);
+        $paged = max(1, isset($_GET['paged']) ? (int) $_GET['paged'] : 1);
+        $offset = ($paged - 1) * self::LOG_PER_PAGE;
+        $has_filter_api = method_exists('AI_Bridge_Logger', 'count_filtered');
+        $total = $has_filter_api ? AI_Bridge_Logger::count_filtered($filters) : 0;
+        $rows = $has_filter_api ? AI_Bridge_Logger::recent(self::LOG_PER_PAGE, $offset, $filters) : AI_Bridge_Logger::recent();
+        $tools = method_exists('AI_Bridge_Logger', 'distinct_tools') ? AI_Bridge_Logger::distinct_tools() : [];
+        if (!$has_filter_api) {
+            $total = count($rows);
+        }
+        $total_pages = max(1, (int) ceil($total / self::LOG_PER_PAGE));
+
+        $export_fields = [];
+        foreach (['tool' => 'log_tool', 'status' => 'log_status', 'connection' => 'log_connection'] as $key => $field) {
+            if (!empty($filters[$key])) {
+                $export_fields[$field] = $filters[$key];
+            }
+        }
+        $filter_action = (function_exists('is_network_admin') && is_network_admin()) ? network_admin_url('admin.php') : admin_url('admin.php');
+        ?>
+        <div class="aib-toolbar">
+            <form method="get" action="<?php echo esc_url($filter_action); ?>" class="aib-filters">
+                <input type="hidden" name="page" value="<?php echo esc_attr(self::PAGE); ?>">
+                <input type="hidden" name="tab" value="activity">
+                <label class="screen-reader-text" for="aib-log-tool"><?php esc_html_e('Tool', 'ai-bridge'); ?></label>
+                <select id="aib-log-tool" name="log_tool">
+                    <option value=""><?php esc_html_e('All tools', 'ai-bridge'); ?></option>
+                    <?php foreach ($tools as $tool_name) : ?>
+                        <option value="<?php echo esc_attr($tool_name); ?>"<?php echo ($filters['tool'] ?? '') === $tool_name ? ' selected' : ''; ?>><?php echo esc_html($tool_name); ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <label class="screen-reader-text" for="aib-log-status"><?php esc_html_e('Status', 'ai-bridge'); ?></label>
+                <select id="aib-log-status" name="log_status">
+                    <option value=""><?php esc_html_e('All results', 'ai-bridge'); ?></option>
+                    <?php foreach (['ok' => __('ok', 'ai-bridge'), 'error' => __('error', 'ai-bridge'), 'running' => __('running', 'ai-bridge')] as $val => $label) : ?>
+                        <option value="<?php echo esc_attr($val); ?>"<?php echo ($filters['status'] ?? '') === $val ? ' selected' : ''; ?>><?php echo esc_html($label); ?></option>
+                    <?php endforeach; ?>
+                </select>
+                <label class="screen-reader-text" for="aib-log-conn"><?php esc_html_e('Connection', 'ai-bridge'); ?></label>
+                <input id="aib-log-conn" type="search" name="log_connection" value="<?php echo esc_attr($filters['connection'] ?? ''); ?>" placeholder="<?php esc_attr_e('Filter connection…', 'ai-bridge'); ?>">
+                <button type="submit" class="button"><?php esc_html_e('Filter', 'ai-bridge'); ?></button>
+                <?php if ($filters) : ?>
+                    <a class="button-link" href="<?php echo esc_url(self::page_url('activity')); ?>"><?php esc_html_e('Reset', 'ai-bridge'); ?></a>
+                <?php endif; ?>
+            </form>
+            <div class="aib-row">
+                <?php self::action_form('ai_bridge_export_log', __('Export JSON', 'ai-bridge'), 'secondary', $export_fields); ?>
+                <?php self::action_form('ai_bridge_clear_log', __('Clear log', 'ai-bridge'), 'secondary'); ?>
+            </div>
+        </div>
+        <?php
         if (!$rows) {
-            echo '<div class="aib-card aib-empty"><p>' . esc_html__('No activity yet. Every tool call will appear here.', 'ai-bridge') . '</p></div>';
+            echo '<div class="aib-card aib-empty"><p>' . esc_html($filters ? __('No matching activity records.', 'ai-bridge') : __('No activity yet. Every tool call will appear here.', 'ai-bridge')) . '</p></div>';
             return;
         }
         $badges = ['ok' => 'is-ok', 'error' => 'is-error', 'running' => 'is-warn'];
         ?>
-        <p class="description"><?php printf(esc_html__('The latest 100 calls. Records are kept for %d days.', 'ai-bridge'), (int) AI_Bridge_Logger::RETENTION_DAYS); ?></p>
+        <p class="description"><?php printf(esc_html__('Showing %1$d of %2$d calls. Records are kept for %3$d days.', 'ai-bridge'), count($rows), (int) $total, (int) AI_Bridge_Logger::RETENTION_DAYS); ?></p>
         <table class="widefat striped aib-log">
             <thead><tr>
                 <th scope="col"><?php esc_html_e('Time', 'ai-bridge'); ?></th>
@@ -347,6 +520,93 @@ class AI_Bridge_Admin
             <?php endforeach; ?>
             </tbody>
         </table>
+        <?php if ($total_pages > 1) : ?>
+            <?php $encoded_filters = array_map('rawurlencode', $export_fields); ?>
+            <div class="aib-pagination">
+                <?php if ($paged > 1) : ?>
+                    <a class="button" href="<?php echo esc_url(add_query_arg($encoded_filters + ['paged' => $paged - 1], self::page_url('activity'))); ?>">&larr; <?php esc_html_e('Newer', 'ai-bridge'); ?></a>
+                <?php endif; ?>
+                <span class="description"><?php printf(esc_html__('Page %1$d of %2$d', 'ai-bridge'), $paged, $total_pages); ?></span>
+                <?php if ($paged < $total_pages) : ?>
+                    <a class="button" href="<?php echo esc_url(add_query_arg($encoded_filters + ['paged' => $paged + 1], self::page_url('activity'))); ?>"><?php esc_html_e('Older', 'ai-bridge'); ?> &rarr;</a>
+                <?php endif; ?>
+            </div>
+        <?php endif; ?>
+        <?php
+    }
+
+    private static function render_backups()
+    {
+        $file_backups = class_exists('AI_Bridge_Backup') ? AI_Bridge_Backup::list_all('', 100) : [];
+        $db_exports = (class_exists('AI_Bridge_Backup') && method_exists('AI_Bridge_Backup', 'list_exports')) ? AI_Bridge_Backup::list_exports(100) : [];
+        if (is_wp_error($file_backups)) {
+            echo '<div class="aib-notice is-error"><p>' . esc_html($file_backups->get_error_message()) . '</p></div>';
+            return;
+        }
+        if (is_wp_error($db_exports)) {
+            $db_exports = [];
+        }
+        if (!$file_backups && !$db_exports) {
+            ?>
+            <div class="aib-card aib-empty">
+                <p><?php esc_html_e('No automatic backups yet. File edits and database exports are saved here for 14 days.', 'ai-bridge'); ?></p>
+            </div>
+            <?php
+            return;
+        }
+        $format_bytes = static function ($bytes) {
+            return function_exists('size_format') ? size_format((int) $bytes) : ((int) $bytes . ' B');
+        };
+        ?>
+        <p class="description"><?php printf(esc_html__('Automatic backups before file writes/deletes and database exports. Kept for %d days.', 'ai-bridge'), class_exists('AI_Bridge_Backup') ? (int) AI_Bridge_Backup::RETENTION_DAYS : 14); ?></p>
+        <?php if ($file_backups) : ?>
+            <h2><?php esc_html_e('File backups', 'ai-bridge'); ?></h2>
+            <table class="widefat striped">
+                <thead><tr>
+                    <th scope="col"><?php esc_html_e('File', 'ai-bridge'); ?></th>
+                    <th scope="col"><?php esc_html_e('Created', 'ai-bridge'); ?></th>
+                    <th scope="col"><?php esc_html_e('Size', 'ai-bridge'); ?></th>
+                    <th scope="col"><span class="screen-reader-text"><?php esc_html_e('Actions', 'ai-bridge'); ?></span></th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($file_backups as $row) : ?>
+                    <tr>
+                        <td><code><?php echo esc_html((string) ($row['path'] ?? '')); ?></code><br><small><?php echo esc_html((string) $row['id']); ?></small></td>
+                        <td><?php echo esc_html(wp_date('Y-m-d H:i:s', (int) ($row['time'] ?? 0))); ?></td>
+                        <td><?php echo esc_html($format_bytes($row['size'] ?? 0)); ?></td>
+                        <td class="aib-actions-inline">
+                            <?php self::action_form('ai_bridge_restore_backup', __('Restore', 'ai-bridge'), 'secondary', ['id' => $row['id']]); ?>
+                            <?php self::action_form('ai_bridge_delete_backup', __('Delete', 'ai-bridge'), 'link-delete', ['id' => $row['id']]); ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        <?php endif; ?>
+
+        <?php if ($db_exports) : ?>
+            <h2><?php esc_html_e('Database exports', 'ai-bridge'); ?></h2>
+            <table class="widefat striped">
+                <thead><tr>
+                    <th scope="col"><?php esc_html_e('Export', 'ai-bridge'); ?></th>
+                    <th scope="col"><?php esc_html_e('Created', 'ai-bridge'); ?></th>
+                    <th scope="col"><?php esc_html_e('Size', 'ai-bridge'); ?></th>
+                    <th scope="col"><span class="screen-reader-text"><?php esc_html_e('Actions', 'ai-bridge'); ?></span></th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($db_exports as $row) : ?>
+                    <tr>
+                        <td><code><?php echo esc_html((string) $row['id']); ?>.sql.bak</code></td>
+                        <td><?php echo esc_html(wp_date('Y-m-d H:i:s', (int) ($row['time'] ?? 0))); ?></td>
+                        <td><?php echo esc_html($format_bytes($row['size'] ?? 0)); ?></td>
+                        <td class="aib-actions-inline">
+                            <?php self::action_form('ai_bridge_delete_backup', __('Delete', 'ai-bridge'), 'link-delete', ['id' => $row['id']]); ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        <?php endif; ?>
         <?php
     }
 

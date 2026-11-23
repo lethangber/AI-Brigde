@@ -48,11 +48,11 @@ SQL queries require `full`, because database rows can expose password hashes and
 
 ## Tools
 
-- **Files:** `file_list` `file_read` `file_search` `file_write` `file_edit` `file_move` `file_delete` `backup_list` `backup_restore`
+- **Files:** `file_list` `file_read` `file_search` `file_write` `file_edit` `file_move` `file_delete` `backup_list` `backup_restore` `debug_log_read`
 - **.htaccess:** `htaccess_read` `htaccess_write`
 - **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export`
-- **Code:** `php_execute` `wp_cli`
-- **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `media_sideload` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `theme_list` `theme_install` `theme_switch`
+- **Code:** `php_execute` `wp_cli` `runtime_info` `elementor_flush_css`
+- **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `term_list` `term_save` `term_delete` `media_list` `media_update` `media_upload` `media_sideload` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `plugin_update` `plugin_delete` `theme_list` `theme_install` `theme_switch` `rewrite_flush`
 - **Site checks:** `cache_clear` `page_check`
 - **Abilities** (WordPress 6.9+): `ability_list` `ability_get` `ability_run`
 
@@ -91,6 +91,14 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 - `cache_clear` does not reach host or CDN caches (Cloudflare, Varnish) unless a supported plugin manages them.
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.4.0
+
+- **Security & reliability fixes:** Block symlink escapes in `file_search` and `file_list`; guard unreadable subdirectories with `CATCH_GET_CHILD`; properly `rawurlencode()` OAuth query parameters across WordPress login redirects; anchor `/.well-known/` routes and handle `OPTIONS` CORS preflight; rate-limit failed `/mcp` auth and `/oauth/token` requests and log auth failures; verify DB inserts when issuing tokens/OAuth credentials; cap MCP response size, `wp_cli` output and `php_execute` return size; stream `db_query` unbuffered on mysqli to prevent OOM and make `db_export` atomic with PK-cursor pagination; fix `mb_substr()` fallback and multi-type JSON-LD `@type` arrays in `page_check`; harden `content` scope in `post_save` against non-public CPTs and protected `_` meta keys; fix Apache 2.4 backup `.htaccess` and multisite uninstall/subsite admin management.
+- **PHP runtime probe & rollback:** `file_write` and `file_edit` now probe the home page and MCP route after writing `.php` files and automatically roll back on regression (`verify_php: false` to opt out).
+- **New WordPress & ops tools:** `term_list`, `term_save`, `term_delete`, `media_list`, `media_update`, `media_upload`, `debug_log_read`, `rewrite_flush`, `plugin_update`, `plugin_delete`; `post_save` adds `date`, `date_gmt`, `author`, and meta deletion via `null`; `site_info.integrations.cache` now detects all 11 supported cache plugins.
+- **MCP & Updater:** Support MCP protocol `2025-11-25` and `MCP-Protocol-Version` header; add `requires`/`requires_php`/`tested` metadata and SHA-256 package checksum verification to the GitHub updater.
+- **Admin UI & Wizard:** New **Backups** tab (restore/delete file backups and DB exports in wp-admin); **Activity** log filtering, pagination, JSON export and Clear log; **Connections** owner display and **Revoke all**; smart **Test connection** auto-detects stripped `Authorization` headers and switches configs to `X-AI-Bridge-Token`; CSP-clean WordPress script enqueue and i18n textdomain loading.
 
 ## 1.3.0
 

@@ -19,6 +19,11 @@ class AI_Bridge_Test_WPDB
 
     public function get_charset_collate() { return ''; }
 
+    public function esc_like($text)
+    {
+        return addcslashes((string) $text, '_%\\');
+    }
+
     public function prepare($sql, ...$args)
     {
         $pdo = $this->pdo;

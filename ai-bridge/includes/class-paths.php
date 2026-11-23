@@ -73,7 +73,7 @@ class AI_Bridge_Paths
         return false;
     }
 
-    private static function is_allowed($path)
+    public static function is_allowed($path)
     {
         // wp-config.php may sit one level above the WordPress root.
         $config = realpath(dirname(ABSPATH) . '/wp-config.php');
@@ -81,7 +81,7 @@ class AI_Bridge_Paths
             return true;
         }
         // With WordPress in a subfolder, the rewrite rules sit in the home folder above it.
-        if (self::same($path, AI_Bridge_Htaccess::default_path())) {
+        if (class_exists('AI_Bridge_Htaccess') && self::same($path, AI_Bridge_Htaccess::default_path())) {
             return true;
         }
 
@@ -97,6 +97,21 @@ class AI_Bridge_Paths
             }
         }
         return false;
+    }
+
+    /**
+     * Resolves an existing path (following symlinks) and confirms it stays within allowed roots.
+     *
+     * @return string|null Normalized real path, or null when broken or outside allowed roots.
+     */
+    public static function real_allowed($path)
+    {
+        $real = realpath($path);
+        if ($real === false) {
+            return null;
+        }
+        $normalized = rtrim(wp_normalize_path($real), '/');
+        return self::is_allowed($normalized) ? $normalized : null;
     }
 
     private static function collapse($path)

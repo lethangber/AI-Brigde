@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AI Bridge
  * Description: MCP server that lets AI agents manage this WordPress site: files, database, PHP, WP-CLI, content, plugins and themes. Access is per token and every call is logged.
- * Version: 1.3.0
+ * Version: 1.4.0
  * Requires at least: 5.7
  * Requires PHP: 7.4
  * Author: thang.me by me-toolkit.com
@@ -10,13 +10,14 @@
  * Update URI: https://github.com/lethangber/AI-Brigde
  * License: GPL-2.0-or-later
  * Text Domain: ai-bridge
+ * Domain Path: /languages
  */
 
 if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AI_BRIDGE_VERSION', '1.3.0');
+define('AI_BRIDGE_VERSION', '1.4.0');
 define('AI_BRIDGE_DB_VERSION', '2');
 define('AI_BRIDGE_DIR', __DIR__ . '/');
 
@@ -44,6 +45,7 @@ if (is_admin()) {
 }
 
 add_action('plugins_loaded', 'ai_bridge_maybe_upgrade');
+add_action('init', 'ai_bridge_load_textdomain');
 AI_Bridge_OAuth::init();
 AI_Bridge_Updater::init();
 add_action('rest_api_init', ['AI_Bridge_Server', 'register_routes']);
@@ -83,6 +85,11 @@ function ai_bridge_activate()
     if (!wp_next_scheduled('ai_bridge_daily')) {
         wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', 'ai_bridge_daily');
     }
+}
+
+function ai_bridge_load_textdomain()
+{
+    load_plugin_textdomain('ai-bridge', false, dirname(plugin_basename(__FILE__)) . '/languages');
 }
 
 function ai_bridge_deactivate()

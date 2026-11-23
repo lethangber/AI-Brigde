@@ -19,26 +19,40 @@ class AI_Bridge_Backup
      */
     public static function dir()
     {
-        $key = get_option('ai_bridge_backup_key');
-        if (!$key) {
-            $key = strtolower(wp_generate_password(24, false));
-            update_option('ai_bridge_backup_key', $key, false);
+        if (defined('AI_BRIDGE_BACKUP_DIR') && AI_BRIDGE_BACKUP_DIR) {
+            $dir = rtrim(wp_normalize_path((string) AI_BRIDGE_BACKUP_DIR), '/');
+        } else {
+            $key = get_option('ai_bridge_backup_key');
+            if (!$key) {
+                $key = strtolower(wp_generate_password(24, false));
+                update_option('ai_bridge_backup_key', $key, false);
+            }
+            $dir = WP_CONTENT_DIR . '/ai-bridge-backups-' . $key;
         }
-
-        $dir = WP_CONTENT_DIR . '/ai-bridge-backups-' . $key;
         if (!is_dir($dir)) {
             if (!wp_mkdir_p($dir)) {
                 return new WP_Error('backup_dir_failed', 'Could not create the backup folder: ' . $dir);
             }
             file_put_contents($dir . '/index.php', "<?php\n// Silence is golden.\n");
-            file_put_contents($dir . '/.htaccess', "Require all denied\nDeny from all\n");
+            file_put_contents(
+                $dir . '/.htaccess',
+                "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n",
+            );
         }
         return $dir;
     }
 
     public static function is_backup_path($path)
     {
-        return strpos(wp_normalize_path($path), '/ai-bridge-backups-') !== false;
+        $normalized = wp_normalize_path($path);
+        if (strpos($normalized, '/ai-bridge-backups-') !== false) {
+            return true;
+        }
+        if (defined('AI_BRIDGE_BACKUP_DIR') && AI_BRIDGE_BACKUP_DIR) {
+            $custom = rtrim(wp_normalize_path((string) AI_BRIDGE_BACKUP_DIR), '/');
+            return $normalized === $custom || strpos($normalized, $custom . '/') === 0;
+        }
+        return false;
     }
 
     /**
@@ -103,7 +117,7 @@ class AI_Bridge_Backup
         }
 
         $meta = json_decode((string) @file_get_contents($dir . '/' . $id . '.json'), true);
-        if (!is_array($meta) || !is_file($dir . '/' . $id . '.bak')) {
+        if (!is_array($meta) || empty($meta['path']) || !is_string($meta['path']) || !is_file($dir . '/' . $id . '.bak')) {
             return new WP_Error('backup_not_found', 'Backup not found: ' . $id);
         }
 
@@ -115,7 +129,62 @@ class AI_Bridge_Backup
         if (!copy($dir . '/' . $id . '.bak', $meta['path'])) {
             return new WP_Error('restore_failed', 'Could not restore: ' . $meta['path']);
         }
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($meta['path'], true);
+        }
         return ['restored' => $meta['path'], 'backup_of_replaced_file' => $previous];
+    }
+
+    public static function list_exports($limit = 50)
+    {
+        $dir = self::dir();
+        if (is_wp_error($dir)) {
+            return $dir;
+        }
+        $rows = [];
+        $files = glob($dir . '/db-*.sql.bak') ?: [];
+        rsort($files);
+        foreach ($files as $file) {
+            $rows[] = [
+                'id' => basename($file, '.sql.bak'),
+                'file' => wp_normalize_path($file),
+                'time' => (int) filemtime($file),
+                'size' => (int) filesize($file),
+            ];
+            if (count($rows) >= $limit) {
+                break;
+            }
+        }
+        return $rows;
+    }
+
+    /**
+     * @return true|WP_Error
+     */
+    public static function delete($id)
+    {
+        $dir = self::dir();
+        if (is_wp_error($dir)) {
+            return $dir;
+        }
+        if (preg_match('/^\d{8}-\d{6}-[0-9a-f]{8}$/', $id)) {
+            $removed = false;
+            foreach (['.bak', '.json'] as $ext) {
+                $target = $dir . '/' . $id . $ext;
+                if (is_file($target) && @unlink($target)) {
+                    $removed = true;
+                }
+            }
+            return $removed ? true : new WP_Error('backup_not_found', 'Backup not found: ' . $id);
+        }
+        if (preg_match('/^db-\d{8}-\d{6}-[0-9a-f]{8}$/', $id)) {
+            $target = $dir . '/' . $id . '.sql.bak';
+            if (is_file($target) && @unlink($target)) {
+                return true;
+            }
+            return new WP_Error('backup_not_found', 'Database export not found: ' . $id);
+        }
+        return new WP_Error('invalid_backup_id', 'Invalid backup id.');
     }
 
     public static function prune()

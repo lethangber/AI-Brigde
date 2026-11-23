@@ -2,9 +2,10 @@
   'use strict';
 
   var data = window.AIB_CONNECT;
+  var i18n = data.i18n || {};
   var name = data.name;
   var url = data.url;
-  var state = { tool: data.tool, method: data.method };
+  var state = { tool: data.tool, method: data.method, altHeader: false };
   var secret = data.secret;
   // Keep the one-time credential in this closure only.
   delete data.secret;
@@ -14,12 +15,24 @@
     return JSON.stringify(value, null, 2);
   }
 
+  function authHeaderName() {
+    return state.altHeader && state.method === 'token' ? 'X-AI-Bridge-Token' : 'Authorization';
+  }
+
+  function authHeaderValue(header) {
+    if (!header) return '';
+    if (state.altHeader && state.method === 'token' && header.indexOf('Bearer ') === 0) {
+      return header.slice(7);
+    }
+    return header;
+  }
+
   // A header value can hold spaces, which breaks mcp-remote's arguments on Windows, so it travels in an env var.
   function bridge(header) {
     var server = { command: 'npx', args: ['-y', 'mcp-remote', url] };
     if (header) {
-      server.args.push('--header', 'Authorization:${AIB_AUTH}');
-      server.env = { AIB_AUTH: header };
+      server.args.push('--header', authHeaderName() + ':${AIB_AUTH}');
+      server.env = { AIB_AUTH: authHeaderValue(header) };
     }
     return server;
   }
@@ -35,7 +48,10 @@
     return function (header) {
       var server = Object.assign({}, extra || {});
       server[field] = url;
-      if (header) server.headers = { Authorization: header };
+      if (header) {
+        server.headers = {};
+        server.headers[authHeaderName()] = authHeaderValue(header);
+      }
       return server;
     };
   }
@@ -55,7 +71,7 @@
   var TOOLS = [
     { id: 'claude-code', label: 'Claude Code', config: function (h) {
       var cmd = 'claude mcp add --transport http --scope user ' + name + ' "' + url + '"';
-      if (h) cmd += ' --header "Authorization: ' + h + '"';
+      if (h) cmd += ' --header "' + authHeaderName() + ': ' + authHeaderValue(h) + '"';
       return { where: h ? 'Run in a terminal:' : 'Run in a terminal, then type /mcp inside Claude Code to sign in:', text: cmd };
     } },
     { id: 'claude-desktop', label: 'Claude Desktop', config: mcpJson('claude_desktop_config.json (Settings → Developer → Edit Config), then restart the app') },
@@ -66,7 +82,9 @@
       if (!h) {
         return { where: 'Run in a terminal. Approve access in WordPress, then start a new Codex chat (Desktop and CLI share ~/.codex/config.toml):', text: 'codex mcp add ' + name + ' --url "' + url + '"\ncodex mcp login ' + name };
       }
-      return { where: 'Add to ~/.codex/config.toml (Windows: %USERPROFILE%/.codex/config.toml), then start a new Codex chat. Keep this secret out of Git.', text: '[mcp_servers.' + name + ']\nurl = ' + JSON.stringify(url) + '\nhttp_headers = { Authorization = ' + JSON.stringify(h) + ' }' };
+      var hKey = authHeaderName();
+      var tomlKey = /^[A-Za-z0-9_-]+$/.test(hKey) ? hKey : JSON.stringify(hKey);
+      return { where: 'Add to ~/.codex/config.toml (Windows: %USERPROFILE%/.codex/config.toml), then start a new Codex chat. Keep this secret out of Git.', text: '[mcp_servers.' + name + ']\nurl = ' + JSON.stringify(url) + '\nhttp_headers = { ' + tomlKey + ' = ' + JSON.stringify(authHeaderValue(h)) + ' }' };
     } },
     { id: 'gemini', label: 'Gemini CLI', config: mcpJson('~/.gemini/settings.json', direct('httpUrl')) },
     { id: 'antigravity', label: 'Antigravity', config: mcpJson('~/.gemini/config/mcp_config.json', direct('serverUrl')) },
@@ -116,7 +134,7 @@
       '- Server name: ' + name,
       '- Server URL: ' + url,
       header
-        ? '- Authentication: an HTTP Authorization header. Wherever a configuration below says ' + PLACEHOLDER + ', use this value, which is a secret to keep out of Git and shared files: ' + header
+        ? '- Authentication: an HTTP ' + authHeaderName() + ' header. Wherever a configuration below says ' + PLACEHOLDER + ', use this value, which is a secret to keep out of Git and shared files: ' + authHeaderValue(header)
         : '- Authentication: OAuth. After adding the server, start the sign-in your app offers. WordPress opens in the browser and I approve access there.',
       '',
       'Steps:',
@@ -148,7 +166,7 @@
       'Connection details:',
       '- Server name: ' + name,
       '- Server URL: ' + url,
-      header ? '- Authentication: send the HTTP header "Authorization: ' + header + '"' : '- Authentication: OAuth. Sign-in happens in the browser and I will approve it.',
+      header ? '- Authentication: send the HTTP header "' + authHeaderName() + ': ' + authHeaderValue(header) + '"' : '- Authentication: OAuth. Sign-in happens in the browser and I will approve it.',
       '',
       'Use exactly this configuration. ' + result.where,
       '',
@@ -177,6 +195,8 @@
 
     var hasSecret = secret && secret.method === state.method;
     show($('aib-test-box'), !!hasSecret);
+    if ($('aib-alt-header-box')) show($('aib-alt-header-box'), !!hasSecret && state.method === 'token');
+    if ($('aib-alt-header')) $('aib-alt-header').checked = state.altHeader;
     $('aib-test-result').textContent = '';
     var blocked = data.enabled === false || data.secure === false;
     $('aib-status').dataset.state = blocked ? 'error' : '';
@@ -232,6 +252,13 @@
   toolsBox.addEventListener('change', function () { state.tool = toolsBox.value; render(); });
 
   var testing = false;
+  function sendPing(headers, signal) {
+    return fetch(url, {
+      method: 'POST', credentials: 'omit', cache: 'no-store', signal: signal,
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 'connection-test', method: 'ping' }),
+    });
+  }
   $('aib-test').addEventListener('click', async function () {
     if (testing || !secret || secret.method !== state.method) return;
     testing = true;
@@ -239,19 +266,28 @@
     var result = $('aib-test-result');
     var method = state.method;
     button.disabled = true;
-    result.textContent = 'Checking…';
+    result.textContent = i18n.checking || 'Checking…';
     var controller = new AbortController();
     var timeout = setTimeout(function () { controller.abort(); }, 15000);
     try {
-      var response = await fetch(url, {
-        method: 'POST', credentials: 'omit', cache: 'no-store', signal: controller.signal,
-        headers: { 'Content-Type': 'application/json', Authorization: secret.header },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 'connection-test', method: 'ping' }),
-      });
-      var body = await response.json();
+      var headers = {};
+      headers[authHeaderName()] = authHeaderValue(secret.header);
+      var response = await sendPing(headers, controller.signal);
+      var body = await response.json().catch(function () { return {}; });
       if (state.method !== method) return;
       if (response.ok && body.jsonrpc === '2.0' && body.id === 'connection-test' && body.result && !body.error) {
-        result.textContent = 'Connected. The server accepted your credential.';
+        result.textContent = i18n.connected || 'Connected. The server accepted your credential.';
+      } else if (response.status === 401 && method === 'token' && !state.altHeader && secret.header.indexOf('Bearer ') === 0) {
+        var altRes = await sendPing({ 'X-AI-Bridge-Token': secret.header.slice(7) }, controller.signal);
+        var altBody = await altRes.json().catch(function () { return {}; });
+        if (state.method !== method) return;
+        if (altRes.ok && altBody.jsonrpc === '2.0' && altBody.id === 'connection-test' && altBody.result && !altBody.error) {
+          state.altHeader = true;
+          render();
+          result.textContent = i18n.connectedAlt || 'Connected via X-AI-Bridge-Token. Your host strips the Authorization header — configuration below has been switched to X-AI-Bridge-Token.';
+        } else {
+          result.textContent = 'Connection refused (HTTP 401). The credential may be invalid, expired, or the host may be stripping the Authorization header.';
+        }
       } else {
         result.textContent = 'Connection refused (HTTP ' + response.status + '). ' +
           (response.status === 401 ? 'The credential may be invalid, expired, or the host may be stripping the Authorization header.' :
@@ -269,6 +305,19 @@
     }
   });
 
+  var altCheckbox = $('aib-alt-header');
+  if (altCheckbox) {
+    altCheckbox.addEventListener('change', function () {
+      state.altHeader = altCheckbox.checked;
+      render();
+    });
+  }
+
+  var endpointInput = $('aib-endpoint');
+  if (endpointInput) {
+    endpointInput.addEventListener('focus', function () { endpointInput.select(); });
+  }
+
   document.querySelectorAll('.aib-method').forEach(function (button) {
     button.addEventListener('click', function () { state.method = button.dataset.method; render(); });
   });
@@ -281,7 +330,7 @@
         ? navigator.clipboard.writeText(target.textContent)
         : Promise.reject(new Error('Clipboard unavailable'));
       copy.then(function () {
-        button.textContent = 'Copied';
+        button.textContent = i18n.copied || 'Copied';
         setTimeout(function () { button.textContent = original; }, 1500);
       }).catch(function () {
         var selection = window.getSelection();
@@ -289,7 +338,7 @@
         range.selectNodeContents(target);
         selection.removeAllRanges();
         selection.addRange(range);
-        button.textContent = 'Text selected — press Ctrl+C / Cmd+C';
+        button.textContent = i18n.selected || 'Text selected — press Ctrl+C / Cmd+C';
         setTimeout(function () { button.textContent = original; }, 4000);
       });
     });

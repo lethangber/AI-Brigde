@@ -187,6 +187,9 @@ function ai_bridge_register_tool_abilities()
 function ai_bridge_run_tool_as_ability($name, array $input)
 {
     $tool = AI_Bridge_Tools::get($name);
+    if ($tool === null) {
+        return new WP_Error('unknown_tool', 'Unknown tool: ' . $name);
+    }
     $user = wp_get_current_user();
     $context = ['token_id' => 'abilities', 'label' => 'Abilities API: ' . $user->user_login, 'scope' => 'full', 'user_id' => (int) $user->ID];
 
@@ -199,7 +202,14 @@ function ai_bridge_run_tool_as_ability($name, array $input)
             $outcome = new WP_Error('tool_exception', get_class($e) . ': ' . $e->getMessage());
         }
         $duration = (int) round((microtime(true) - $started) * 1000);
-        AI_Bridge_Logger::finish($log_id, is_wp_error($outcome) ? 'error' : 'ok', is_wp_error($outcome) ? $outcome->get_error_message() : '', $duration);
+        if (is_wp_error($outcome)) {
+            AI_Bridge_Logger::finish($log_id, 'error', $outcome->get_error_message(), $duration);
+            return $outcome;
+        }
+        $failed = ($name === 'php_execute' && is_array($outcome) && ($outcome['success'] ?? true) === false)
+            || ($name === 'wp_cli' && is_array($outcome) && (!empty($outcome['timed_out']) || ($outcome['exit_code'] ?? -1) !== 0));
+        $failure_message = $failed ? (string) ($outcome['exception']['message'] ?? ($outcome['timed_out'] ?? false ? 'WP-CLI timed out.' : ($outcome['stderr'] ?? 'Execution failed.'))) : '';
+        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', $failure_message, $duration);
         return $outcome;
     });
 }

@@ -21,9 +21,16 @@ jobs:
           fi
       - name: Check PHP syntax
         run: find ai-bridge -name '*.php' -print0 | xargs -0 -n1 php -l
-      - name: Build the package
-        run: zip -r ai-bridge.zip ai-bridge
+      - name: Run PHP unit tests
+        run: |
+          for t in tests/*-unit.php; do
+            php "$t"
+          done
+      - name: Build the package and checksum
+        run: |
+          zip -r ai-bridge.zip ai-bridge
+          sha256sum ai-bridge.zip > ai-bridge.zip.sha256
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" ai-bridge.zip --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" ai-bridge.zip ai-bridge.zip.sha256 --generate-notes

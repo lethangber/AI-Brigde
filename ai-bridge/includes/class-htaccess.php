@@ -189,7 +189,7 @@ class AI_Bridge_Htaccess
     /**
      * @return array HTTP status per check; 0 means no answer, which includes a redirect loop.
      */
-    private static function probe()
+    public static function probe()
     {
         $marker = bin2hex(random_bytes(4));
         return [

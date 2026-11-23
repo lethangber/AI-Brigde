@@ -171,9 +171,11 @@ function ai_bridge_page_check($args)
             return ['url' => $args['url'], 'final_url' => $url, 'status' => null, 'redirects' => $redirects, 'note' => 'The page redirects to another site, which this connection may not fetch.'];
         }
 
+        $is_local_host = in_array($host, ['localhost', '127.0.0.1', '[::1]'], true) || (bool) preg_match('/\.(localhost|test|local)$/', $host);
         $response = wp_remote_get($url, [
             'timeout' => 20,
             'redirection' => 0,
+            'sslverify' => !$is_local_host,
             'user-agent' => $agent,
             'limit_response_size' => 3 * MB_IN_BYTES,
             'headers' => ['Accept' => 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'],
@@ -257,7 +259,8 @@ function ai_bridge_page_facts($html, $base_url)
 
     foreach ($xpath->query('//h1') as $h1) {
         if (count($facts['h1']) < 5) {
-            $facts['h1'][] = mb_substr($text($h1), 0, 200);
+            $h1_text = (string) $text($h1);
+            $facts['h1'][] = function_exists('mb_substr') ? mb_substr($h1_text, 0, 200) : substr($h1_text, 0, 200);
         }
     }
     foreach ($xpath->query('//link[' . sprintf($lower, '@rel') . '="alternate"][@hreflang]') as $link) {
@@ -271,14 +274,27 @@ function ai_bridge_page_facts($html, $base_url)
     }
 
     $types = [];
-    foreach ($xpath->query('//script[@type="application/ld+json"]') as $script) {
+    $collect_types = static function ($node) use (&$collect_types, &$types) {
+        if (!is_array($node)) {
+            return;
+        }
+        if (array_key_exists('@type', $node)) {
+            foreach ((array) $node['@type'] as $type) {
+                if (is_string($type) && $type !== '') {
+                    $types[] = $type;
+                }
+            }
+        }
+        foreach ($node as $key => $child) {
+            if ($key !== '@type' && is_array($child)) {
+                $collect_types($child);
+            }
+        }
+    };
+    foreach ($xpath->query('//script[contains(' . sprintf($lower, '@type') . ',"application/ld+json")]') as $script) {
         $data = json_decode($script->textContent, true);
         if (is_array($data)) {
-            array_walk_recursive($data, static function ($value, $key) use (&$types) {
-                if ($key === '@type') {
-                    $types[] = $value;
-                }
-            });
+            $collect_types($data);
         }
     }
     $facts['json_ld_types'] = array_values(array_unique($types));

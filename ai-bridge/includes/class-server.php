@@ -11,7 +11,8 @@ class AI_Bridge_Server
 {
     const NAMESPACE = 'ai-bridge/v1';
     const ROUTE = '/mcp';
-    const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+    const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+    const DEFAULT_MAX_RESPONSE_BYTES = 2097152;
 
     public static function url()
     {
@@ -34,6 +35,11 @@ class AI_Bridge_Server
             return new WP_REST_Response(null, 405, ['Allow' => 'POST', 'Cache-Control' => 'no-store']);
         }
 
+        $protocol_header = trim((string) $request->get_header('mcp_protocol_version'));
+        if ($protocol_header !== '' && !in_array($protocol_header, self::PROTOCOL_VERSIONS, true)) {
+            return self::respond(self::error(null, -32600, 'Unsupported MCP-Protocol-Version: ' . $protocol_header), 400);
+        }
+
         $body = json_decode($request->get_body(), true);
         if (json_last_error() !== JSON_ERROR_NONE) {
             return self::respond(self::error(null, -32700, 'Parse error'), 400);
@@ -51,12 +57,21 @@ class AI_Bridge_Server
             }
         }
 
-        if (!$responses) {
-            // Notifications only: 202 with an empty body.
-            add_filter('rest_pre_serve_request', '__return_true');
-            return new WP_REST_Response(null, 202);
+        $headers = ['Cache-Control' => 'no-store'];
+        if ($protocol_header !== '') {
+            $headers['MCP-Protocol-Version'] = $protocol_header;
         }
-        return self::respond($is_batch ? $responses : $responses[0]);
+
+        if (!$responses) {
+            // Notifications only: 202 with an empty body. Self-removing filter avoids leaking across internal requests.
+            $empty_body = static function ($served) use (&$empty_body) {
+                remove_filter('rest_pre_serve_request', $empty_body);
+                return true;
+            };
+            add_filter('rest_pre_serve_request', $empty_body);
+            return new WP_REST_Response(null, 202, $headers);
+        }
+        return self::respond($is_batch ? $responses : $responses[0], 200, $headers);
     }
 
     /**
@@ -97,13 +112,13 @@ class AI_Bridge_Server
             'serverInfo' => ['name' => 'ai-bridge', 'title' => 'AI Bridge', 'version' => AI_BRIDGE_VERSION],
             'instructions' => implode("\n", [
                 'You are connected to a live WordPress site: ' . home_url() . '.',
-                'Start with site_info. Prefer the dedicated tools; use php_execute when none fits.',
+                'Start with site_info. Prefer the dedicated tools (post_*, term_*, media_*, file_*, debug_log_read, rewrite_flush); use php_execute when none fits.',
                 'site_info.integrations names the SEO plugin, page builder, shop, cache and translation plugins. Change settings where those plugins keep them; for SEO fields, pass the listed post_meta keys to post_save.',
                 'Abilities that plugins register with the WordPress Abilities API (for example rank-math/... or woocommerce/...) run through ability_list, ability_get and ability_run.',
                 'After changing a page built with Elementor, call elementor_flush_css for it. After any visible change, call cache_clear, then page_check on the URL to confirm what visitors get.',
-                'File tools back up every file they change or delete; backup_list and backup_restore undo those changes.',
+                'File tools back up every file they change or delete; backup_list and backup_restore undo those changes. PHP writes probe the home page and MCP route and automatically roll back on regression.',
                 'Database writes are not backed up automatically, so call db_export on the affected tables first.',
-                'Editing PHP that runs on every request can take the whole site down, including this connection. Keep such edits small and check the site after each one.',
+                'Editing PHP that runs on every request can still break non-probed routes. Keep such edits small and check the site after each one.',
             ]),
         ];
     }
@@ -144,8 +159,23 @@ class AI_Bridge_Server
             || ($name === 'wp_cli' && is_array($outcome) && (!empty($outcome['timed_out']) || ($outcome['exit_code'] ?? -1) !== 0));
         $failure_message = $failed ? (string) ($outcome['exception']['message'] ?? ($outcome['timed_out'] ?? false ? 'WP-CLI timed out.' : ($outcome['stderr'] ?? 'Execution failed.'))) : '';
         AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', $failure_message, $duration);
-        $text = wp_json_encode($outcome, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);
-        return self::result($id, ['content' => [['type' => 'text', 'text' => (string) $text]], 'isError' => $failed]);
+        $json_flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE;
+        $text = (string) wp_json_encode($outcome, $json_flags);
+        $max_bytes = (int) apply_filters('ai_bridge_max_response_bytes', self::DEFAULT_MAX_RESPONSE_BYTES);
+        if ($max_bytes > 0 && strlen($text) > $max_bytes) {
+            $preview_len = max(0, min($max_bytes - 512, 32768));
+            $preview = $preview_len > 0
+                ? (function_exists('mb_strcut') ? mb_strcut($text, 0, $preview_len, 'UTF-8') : substr($text, 0, $preview_len))
+                : '';
+            $text = (string) wp_json_encode([
+                'truncated' => true,
+                'original_bytes' => strlen($text),
+                'max_bytes' => $max_bytes,
+                'note' => 'Tool output exceeded the response size limit. Narrow the query, use offset/limit, or filter the result.',
+                'preview' => $preview,
+            ], $json_flags);
+        }
+        return self::result($id, ['content' => [['type' => 'text', 'text' => $text]], 'isError' => $failed]);
     }
 
     private static function tool_failure($message)
@@ -163,8 +193,8 @@ class AI_Bridge_Server
         return ['jsonrpc' => '2.0', 'id' => $id, 'error' => ['code' => $code, 'message' => $message]];
     }
 
-    private static function respond($payload, $status = 200)
+    private static function respond($payload, $status = 200, array $headers = ['Cache-Control' => 'no-store'])
     {
-        return new WP_REST_Response($payload, $status, ['Cache-Control' => 'no-store']);
+        return new WP_REST_Response($payload, $status, $headers);
     }
 }

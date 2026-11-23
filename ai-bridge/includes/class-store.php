@@ -149,15 +149,21 @@ class AI_Bridge_Store
     }
 
     /**
-     * @return string The id.
+     * @return string|false The id, or false when the insert failed.
      */
     public static function insert_credential(array $row)
     {
         global $wpdb;
         $row += ['id' => bin2hex(random_bytes(8)), 'created' => time()];
         $data = array_intersect_key($row, array_flip(self::CREDENTIAL_COLUMNS));
-        $wpdb->insert(self::credentials_table(), $data);
-        return $row['id'];
+        $inserted = $wpdb->insert(self::credentials_table(), $data);
+        return $inserted === false ? false : $row['id'];
+    }
+
+    public static function delete_all_credentials()
+    {
+        global $wpdb;
+        return $wpdb->query('DELETE FROM ' . self::credentials_table()) !== false;
     }
 
     public static function touch_credential($id, $time)
