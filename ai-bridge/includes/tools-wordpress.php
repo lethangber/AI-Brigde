@@ -103,7 +103,7 @@ function ai_bridge_register_wordpress_tools()
         'title' => ['type' => 'string'],
         'alt' => ['type' => 'string'],
         'attach_to' => ['type' => 'integer', 'minimum' => 0],
-    ], ['url'], 'ai_bridge_media_sideload');
+    ], ['url'], 'ai_bridge_media_sideload', false, false, false, true);
 
     AI_Bridge_Tools::add('user_list', 'read', 'List users with their roles. Password hashes are not returned.', [
         'role' => ['type' => 'string'],
@@ -125,7 +125,7 @@ function ai_bridge_register_wordpress_tools()
         'slug' => ['type' => 'string'],
         'zip_url' => ['type' => 'string', 'format' => 'uri'],
         'activate' => ['type' => 'boolean'],
-    ], [], 'ai_bridge_plugin_install', true);
+    ], [], 'ai_bridge_plugin_install', true, false, false, true);
 
     AI_Bridge_Tools::add('plugin_toggle', 'full', 'Activate or deactivate a plugin. plugin is its file as given by plugin_list.', [
         'plugin' => ['type' => 'string'],
@@ -134,7 +134,7 @@ function ai_bridge_register_wordpress_tools()
 
     AI_Bridge_Tools::add('plugin_update', 'full', 'Update an installed plugin using WordPress\'s upgrader.', [
         'plugin' => ['type' => 'string', 'minLength' => 1, 'description' => 'Plugin file as given by plugin_list.'],
-    ], ['plugin'], 'ai_bridge_plugin_update', true);
+    ], ['plugin'], 'ai_bridge_plugin_update', true, false, false, true);
 
     AI_Bridge_Tools::add('plugin_delete', 'full', 'Delete an inactive plugin. Deactivate it first with plugin_toggle.', [
         'plugin' => ['type' => 'string', 'minLength' => 1, 'description' => 'Plugin file as given by plugin_list.'],
@@ -146,7 +146,7 @@ function ai_bridge_register_wordpress_tools()
         'slug' => ['type' => 'string'],
         'zip_url' => ['type' => 'string', 'format' => 'uri'],
         'activate' => ['type' => 'boolean'],
-    ], [], 'ai_bridge_theme_install', true);
+    ], [], 'ai_bridge_theme_install', true, false, false, true);
 
     AI_Bridge_Tools::add('theme_switch', 'full', 'Activate an installed theme by its stylesheet (folder name).', [
         'stylesheet' => ['type' => 'string'],
@@ -154,7 +154,32 @@ function ai_bridge_register_wordpress_tools()
 
     AI_Bridge_Tools::add('rewrite_flush', 'full', 'Flush WordPress permalink rewrite rules (and update .htaccess if applicable).', [
         'hard' => ['type' => 'boolean', 'description' => 'Update .htaccess too. Default true.'],
-    ], [], 'ai_bridge_rewrite_flush');
+    ], [], 'ai_bridge_rewrite_flush', false, false, true);
+
+    AI_Bridge_Tools::add('cron_list', 'read', 'List scheduled WP-Cron events, sorted by next run time.', [
+        'hook' => ['type' => 'string', 'description' => 'Optional case-insensitive hook name filter.'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 500],
+    ], [], 'ai_bridge_cron_list');
+
+    AI_Bridge_Tools::add('transient_delete', 'full', 'Delete one WordPress transient by name, or purge all expired transients with expired_only=true.', [
+        'name' => ['type' => 'string', 'minLength' => 1, 'description' => 'Transient name without the _transient_ prefix.'],
+        'site' => ['type' => 'boolean', 'description' => 'Delete a site/network transient. Default false.'],
+        'expired_only' => ['type' => 'boolean', 'description' => 'Delete all expired transients in the database when true.'],
+    ], [], 'ai_bridge_transient_delete', true, false, true);
+
+    AI_Bridge_Tools::add('comment_list', 'read', 'List WordPress comments with status, author and post reference.', [
+        'post_id' => ['type' => 'integer', 'minimum' => 1],
+        'status' => ['type' => 'string', 'enum' => ['all', 'approve', 'hold', 'spam', 'trash']],
+        'search' => ['type' => 'string'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 200],
+        'offset' => ['type' => 'integer', 'minimum' => 0],
+    ], [], 'ai_bridge_comment_list');
+
+    AI_Bridge_Tools::add('comment_update', 'content', 'Moderate or update a WordPress comment (approve, hold, spam, trash, untrash or edit content).', [
+        'id' => ['type' => 'integer', 'minimum' => 1],
+        'status' => ['type' => 'string', 'enum' => ['approve', 'hold', 'spam', 'trash', 'untrash']],
+        'content' => ['type' => 'string'],
+    ], ['id'], 'ai_bridge_comment_update', true);
 }
 
 function ai_bridge_site_info()
@@ -183,9 +208,23 @@ function ai_bridge_site_info()
         'post_types' => array_values(get_post_types(['show_ui' => true])),
         'server' => ['software' => (string) ($_SERVER['SERVER_SOFTWARE'] ?? ''), 'reads_htaccess' => AI_Bridge_Htaccess::server_reads_it()],
         'integrations' => ai_bridge_integrations(),
-        'abilities' => function_exists('wp_get_abilities') ? count(wp_get_abilities()) : null,
+        'abilities' => ai_bridge_external_abilities_count(),
         'connection' => ['label' => $context['label'], 'scope' => $context['scope']],
     ];
+}
+
+function ai_bridge_external_abilities_count()
+{
+    if (!function_exists('wp_get_abilities')) {
+        return null;
+    }
+    $count = 0;
+    foreach (wp_get_abilities() as $ability) {
+        if (strpos($ability->get_name(), 'ai-bridge/') !== 0) {
+            $count++;
+        }
+    }
+    return $count;
 }
 
 /**
@@ -250,6 +289,18 @@ function ai_bridge_integrations()
     }
     if (function_exists('sg_cachepress_purge_cache')) {
         $found['cache'][] = ['name' => 'SiteGround Optimizer', 'version' => defined('SiteGround_Optimizer\\VERSION') ? (string) constant('SiteGround_Optimizer\\VERSION') : ''];
+    }
+    if (class_exists('Cache_Enabler')) {
+        $found['cache'][] = ['name' => 'Cache Enabler', 'version' => defined('CACHE_ENABLER_VERSION') ? (string) CACHE_ENABLER_VERSION : ''];
+    }
+    if (class_exists('\\CF\\WordPress\\Hooks')) {
+        $found['cache'][] = ['name' => 'Cloudflare', 'version' => defined('CLOUDFLARE_PLUGIN_VERSION') ? (string) CLOUDFLARE_PLUGIN_VERSION : ''];
+    }
+    if (isset($GLOBALS['kinsta_cache']) && is_object($GLOBALS['kinsta_cache'])) {
+        $found['cache'][] = ['name' => 'Kinsta Cache', 'version' => defined('KINSTAMU_VERSION') ? (string) KINSTAMU_VERSION : ''];
+    }
+    if (class_exists('WpeCommon')) {
+        $found['cache'][] = ['name' => 'WP Engine', 'version' => defined('WPE_PLUGIN_VERSION') ? (string) WPE_PLUGIN_VERSION : ''];
     }
     return $found;
 }
@@ -419,6 +470,11 @@ function ai_bridge_post_save($args)
     foreach ($args['meta'] ?? [] as $key => $value) {
         if (!ai_bridge_content_allows_meta_key((string) $key)) {
             return new WP_Error('protected_meta', sprintf('Modifying protected meta key "%s" requires the full scope.', (string) $key));
+        }
+    }
+    foreach ($args['terms'] ?? [] as $taxonomy => $terms) {
+        if (!ai_bridge_content_allows_taxonomy((string) $taxonomy)) {
+            return new WP_Error('taxonomy_forbidden', sprintf('Assigning terms in taxonomy "%s" requires the full scope.', (string) $taxonomy));
         }
     }
 
@@ -693,6 +749,13 @@ function ai_bridge_media_sideload($args)
         return $temp;
     }
 
+    $max = (int) apply_filters('ai_bridge_max_upload_bytes', 20 * MB_IN_BYTES);
+    $size = @filesize($temp);
+    if ($size !== false && $max > 0 && $size > $max) {
+        @unlink($temp);
+        return new WP_Error('file_too_large', sprintf('Downloaded file is %d bytes; the limit is %d.', $size, $max));
+    }
+
     $name = (string) ($args['filename'] ?? basename((string) wp_parse_url($url, PHP_URL_PATH)));
     $file = ['name' => sanitize_file_name($name), 'tmp_name' => $temp];
     $id = media_handle_sideload($file, (int) ($args['attach_to'] ?? 0), $args['title'] ?? null);
@@ -955,4 +1018,161 @@ function ai_bridge_rewrite_flush($args)
     }
     flush_rewrite_rules($hard);
     return ['flushed' => true, 'hard' => $hard, 'permalinks' => get_option('permalink_structure')];
+}
+
+function ai_bridge_cron_list($args)
+{
+    $crons = function_exists('_get_cron_array') ? _get_cron_array() : [];
+    if (!is_array($crons)) {
+        $crons = [];
+    }
+    $hook_filter = (string) ($args['hook'] ?? '');
+    $limit = max(1, min(500, (int) ($args['limit'] ?? 100)));
+    $events = [];
+    ksort($crons);
+    foreach ($crons as $timestamp => $hooks) {
+        if (!is_array($hooks)) {
+            continue;
+        }
+        foreach ($hooks as $hook => $instances) {
+            if ($hook_filter !== '' && stripos((string) $hook, $hook_filter) === false) {
+                continue;
+            }
+            foreach ((array) $instances as $sig => $data) {
+                $events[] = [
+                    'hook' => (string) $hook,
+                    'timestamp' => (int) $timestamp,
+                    'next_run_utc' => gmdate('c', (int) $timestamp),
+                    'schedule' => (string) ($data['schedule'] ?? ''),
+                    'interval' => isset($data['interval']) ? (int) $data['interval'] : null,
+                    'args_count' => is_array($data['args'] ?? null) ? count($data['args']) : 0,
+                ];
+                if (count($events) >= $limit) {
+                    return ['events' => $events, 'truncated' => true];
+                }
+            }
+        }
+    }
+    return ['events' => $events, 'truncated' => false];
+}
+
+function ai_bridge_transient_delete($args)
+{
+    global $wpdb;
+
+    if (!empty($args['expired_only'])) {
+        $now = time();
+        $deleted = 0;
+        $expired = $wpdb->get_col($wpdb->prepare(
+            "SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND CAST(option_value AS UNSIGNED) < %d",
+            $wpdb->esc_like('_transient_timeout_') . '%',
+            $now,
+        )) ?: [];
+        foreach ($expired as $timeout_key) {
+            $name = substr($timeout_key, strlen('_transient_timeout_'));
+            if (delete_transient($name)) {
+                $deleted++;
+            }
+        }
+        if (is_multisite() && !empty($wpdb->sitemeta)) {
+            $site_expired = $wpdb->get_col($wpdb->prepare(
+                "SELECT meta_key FROM {$wpdb->sitemeta} WHERE meta_key LIKE %s AND CAST(meta_value AS UNSIGNED) < %d",
+                $wpdb->esc_like('_site_transient_timeout_') . '%',
+                $now,
+            )) ?: [];
+            foreach ($site_expired as $timeout_key) {
+                $name = substr($timeout_key, strlen('_site_transient_timeout_'));
+                if (delete_site_transient($name)) {
+                    $deleted++;
+                }
+            }
+        }
+        return ['expired_only' => true, 'deleted' => $deleted];
+    }
+
+    $name = (string) ($args['name'] ?? '');
+    if ($name === '') {
+        return new WP_Error('invalid_arguments', 'Provide name or set expired_only=true.');
+    }
+    $site = !empty($args['site']);
+    $deleted = $site ? delete_site_transient($name) : delete_transient($name);
+    return ['name' => $name, 'site' => $site, 'deleted' => (bool) $deleted];
+}
+
+function ai_bridge_comment_list($args)
+{
+    $query = [
+        'number' => max(1, min(200, (int) ($args['limit'] ?? 30))),
+        'offset' => max(0, (int) ($args['offset'] ?? 0)),
+        'status' => (string) ($args['status'] ?? 'all'),
+        'orderby' => 'comment_date_gmt',
+        'order' => 'DESC',
+    ];
+    if (!empty($args['post_id'])) {
+        $query['post_id'] = (int) $args['post_id'];
+    }
+    if (!empty($args['search'])) {
+        $query['search'] = (string) $args['search'];
+    }
+    $comments = get_comments($query);
+    $total = (int) get_comments(array_merge($query, ['count' => true, 'number' => 0, 'offset' => 0]));
+    $items = array_map(static function ($comment) {
+        return [
+            'id' => (int) $comment->comment_ID,
+            'post_id' => (int) $comment->comment_post_ID,
+            'author' => (string) $comment->comment_author,
+            'author_email' => (string) $comment->comment_author_email,
+            'date_gmt' => (string) $comment->comment_date_gmt,
+            'status' => wp_get_comment_status($comment->comment_ID),
+            'content' => (string) $comment->comment_content,
+            'parent' => (int) $comment->comment_parent,
+        ];
+    }, is_array($comments) ? $comments : []);
+    return ['total' => $total, 'comments' => $items];
+}
+
+function ai_bridge_comment_update($args)
+{
+    $id = (int) $args['id'];
+    $comment = get_comment($id);
+    if (!$comment) {
+        return new WP_Error('not_found', 'No comment with this id.');
+    }
+    if (!isset($args['status']) && !array_key_exists('content', $args)) {
+        return new WP_Error('invalid_arguments', 'Provide status and/or content to update.');
+    }
+    if (array_key_exists('content', $args)) {
+        $updated = wp_update_comment(wp_slash([
+            'comment_ID' => $id,
+            'comment_content' => (string) $args['content'],
+        ]), true);
+        if (is_wp_error($updated)) {
+            return $updated;
+        }
+    }
+    if (isset($args['status'])) {
+        $status = (string) $args['status'];
+        if ($status === 'untrash') {
+            $ok = wp_untrash_comment($id);
+        } elseif ($status === 'trash') {
+            $ok = wp_trash_comment($id);
+        } elseif ($status === 'spam') {
+            $ok = wp_spam_comment($id);
+        } else {
+            $ok = wp_set_comment_status($id, $status, true);
+        }
+        if (is_wp_error($ok)) {
+            return $ok;
+        }
+        if (!$ok) {
+            return new WP_Error('update_failed', 'Could not update comment status.');
+        }
+    }
+    $fresh = get_comment($id);
+    return [
+        'id' => $id,
+        'post_id' => (int) $fresh->comment_post_ID,
+        'status' => wp_get_comment_status($id),
+        'content' => (string) $fresh->comment_content,
+    ];
 }

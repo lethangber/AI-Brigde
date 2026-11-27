@@ -18,10 +18,10 @@ The MCP server is a live site. Every change is immediately public unless you sav
 
 ## Change safely
 
-- Prefer dedicated tools: `post_save`, `term_list`, `term_save`, `media_list`, `media_update`, `media_upload`, `media_sideload`, `option_set`, `file_edit`, `htaccess_write`, `debug_log_read`, `rewrite_flush`. Use `php_execute` only when none fits.
+- Prefer dedicated tools: `post_save`, `term_list`, `term_save`, `media_list`, `media_update`, `media_upload`, `media_sideload`, `comment_list`, `comment_update`, `cron_list`, `transient_delete`, `option_set`, `file_edit`, `htaccess_write`, `debug_log_read`, `rewrite_flush`, `db_search_replace`. Use `php_execute` only when none fits (it may be disabled on hardened sites).
 - Files: `file_write`, `file_edit` and `file_delete` back up first; `backup_list` and `backup_restore` undo them. PHP with a syntax error is refused, and PHP writes automatically probe the home page and MCP route and roll back on regression (`verify_php: false` disables probing for multi-file refactors).
 - `.htaccess`: use `htaccess_write` with a named `block`. A change that breaks the home page or the MCP route is rolled back automatically.
-- Database: call `db_export` on the tables before `db_execute`. Never search and replace serialized data with SQL; use `wp_cli` `search-replace` or PHP.
+- Database: call `db_export` on the tables before `db_execute` or `db_search_replace`. Never search and replace serialized data with raw SQL; use `db_search_replace` (defaults to `dry_run: true`) or `wp_cli` `search-replace`.
 - Editing a theme's `functions.php` or a plugin file runs on every request. Keep edits small and call `page_check` on the home page after each one; if a non-probed route breaks, restore the backup via `backup_restore` or the wp-admin Backups tab.
 
 ## Verify

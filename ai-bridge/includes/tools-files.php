@@ -248,7 +248,16 @@ function ai_bridge_file_search($args)
     $filter = new RecursiveCallbackFilterIterator(
         new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
         static function ($item) {
-            return !($item->isDir() && in_array($item->getFilename(), ['.git', 'node_modules'], true));
+            if ($item->isDir()) {
+                $name = $item->getFilename();
+                if (in_array($name, ['.git', 'node_modules', 'cache'], true)) {
+                    return false;
+                }
+                if (AI_Bridge_Backup::is_backup_path($item->getPathname())) {
+                    return false;
+                }
+            }
+            return true;
         },
     );
 
@@ -288,7 +297,9 @@ function ai_bridge_file_search($args)
         while (($line = fgets($handle)) !== false && count($matches) < $limit) {
             $number++;
             if (preg_match($pattern, $line)) {
-                $matches[] = ['path' => $name, 'line' => $number, 'text' => substr(rtrim($line), 0, 500)];
+                $trimmed_line = rtrim($line);
+                $snippet = function_exists('mb_strcut') ? mb_strcut($trimmed_line, 0, 500, 'UTF-8') : substr($trimmed_line, 0, 500);
+                $matches[] = ['path' => $name, 'line' => $number, 'text' => $snippet];
             }
         }
         fclose($handle);
@@ -385,6 +396,7 @@ function ai_bridge_apply_php_with_rollback($path, $content)
     }
 
     $result['verified'] = ($before['home'] ?? 0) > 0 && ($after['home'] ?? 0) > 0;
+    $result['status'] = $after;
     if (!$result['verified']) {
         $result['warning'] = 'The site could not call itself, so this PHP change was not runtime-tested. Check the site now.';
     }

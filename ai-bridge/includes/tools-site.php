@@ -8,16 +8,16 @@ add_action('ai_bridge_register_tools', 'ai_bridge_register_site_tools');
 
 function ai_bridge_register_site_tools()
 {
-    AI_Bridge_Tools::add('cache_clear', 'content', 'Clear page caches after a change: WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, WP Fastest Cache, FlyingPress, SiteGround Optimizer, Breeze, Hummingbird, Nginx Helper and Autoptimize. With post_ids or urls, plugins that can purge single pages do only those; the others clear everything.', [
+    AI_Bridge_Tools::add('cache_clear', 'content', 'Clear page caches after a change: WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, WP Fastest Cache, FlyingPress, SiteGround Optimizer, Breeze, Hummingbird, Nginx Helper, Autoptimize, Cache Enabler, Cloudflare, Kinsta Cache and WP Engine. With post_ids or urls, plugins that can purge single pages do only those; the others clear everything.', [
         'post_ids' => ['type' => 'array', 'items' => ['type' => 'integer', 'minimum' => 1], 'maxItems' => 100],
         'urls' => ['type' => 'array', 'items' => ['type' => 'string', 'format' => 'uri'], 'maxItems' => 100],
         'object_cache' => ['type' => 'boolean', 'description' => 'Also flush the object cache (Redis, Memcached). Default false.'],
-    ], [], 'ai_bridge_cache_clear');
+    ], [], 'ai_bridge_cache_clear', false, false, true);
 
     AI_Bridge_Tools::add('page_check', 'read', 'Fetch a page the way a visitor or crawler does and report the status, redirects, cache headers and SEO tags: title, description, robots, canonical, H1, hreflang, Open Graph and JSON-LD types. Use it to verify a change. Read and content connections may only check this site.', [
         'url' => ['type' => 'string', 'minLength' => 1, 'description' => 'Full URL, or a path such as /about/.'],
         'user_agent' => ['type' => 'string', 'description' => 'Default: a desktop browser. "googlebot" uses Googlebot\'s smartphone agent.'],
-    ], ['url'], 'ai_bridge_page_check', false, true);
+    ], ['url'], 'ai_bridge_page_check', false, true, true, true);
 }
 
 /**
@@ -78,6 +78,47 @@ function ai_bridge_cache_purgers()
         'Autoptimize' => [
             'detect' => static function () { return method_exists('autoptimizeCache', 'clearall'); },
             'all' => static function () { call_user_func(['autoptimizeCache', 'clearall']); },
+        ],
+        'Cache Enabler' => [
+            'detect' => static function () { return class_exists('Cache_Enabler') && method_exists('Cache_Enabler', 'clear_complete_cache'); },
+            'all' => static function () { do_action('cache_enabler_clear_complete_cache'); },
+            'post' => static function ($id) { do_action('cache_enabler_clear_page_cache_by_post_id', $id); },
+            'url' => static function ($url) { do_action('cache_enabler_clear_page_cache_by_url', $url); },
+        ],
+        'Cloudflare' => [
+            'detect' => static function () { return class_exists('\\CF\\WordPress\\Hooks'); },
+            'all' => static function () {
+                $hooks = new \CF\WordPress\Hooks();
+                if (method_exists($hooks, 'purgeCacheEverything')) {
+                    $hooks->purgeCacheEverything();
+                }
+            },
+            'post' => static function ($id) {
+                $hooks = new \CF\WordPress\Hooks();
+                if (method_exists($hooks, 'purgeCacheByRelevantURLs')) {
+                    $hooks->purgeCacheByRelevantURLs($id);
+                }
+            },
+        ],
+        'Kinsta Cache' => [
+            'detect' => static function () { return isset($GLOBALS['kinsta_cache']) && is_object($GLOBALS['kinsta_cache']) && isset($GLOBALS['kinsta_cache']->kinsta_cache_purge); },
+            'all' => static function () { $GLOBALS['kinsta_cache']->kinsta_cache_purge->purge_complete_caches(); },
+        ],
+        'WP Engine' => [
+            'detect' => static function () { return class_exists('WpeCommon') && (method_exists('WpeCommon', 'purge_varnish_cache') || method_exists('WpeCommon', 'purge_memcached')); },
+            'all' => static function () {
+                if (method_exists('WpeCommon', 'purge_memcached')) {
+                    \WpeCommon::purge_memcached();
+                }
+                if (method_exists('WpeCommon', 'purge_varnish_cache')) {
+                    \WpeCommon::purge_varnish_cache();
+                }
+            },
+            'post' => static function ($id) {
+                if (method_exists('WpeCommon', 'purge_varnish_cache')) {
+                    \WpeCommon::purge_varnish_cache($id);
+                }
+            },
         ],
     ];
 }
@@ -188,13 +229,16 @@ function ai_bridge_page_check($args)
         $location = (string) wp_remote_retrieve_header($response, 'location');
         if ($status >= 300 && $status < 400 && $location !== '') {
             $next = WP_Http::make_absolute_url($location, $url);
+            if (!preg_match('#^https?://#i', $next)) {
+                return new WP_Error('invalid_redirect', 'Redirect target uses a disallowed scheme: ' . $next);
+            }
             $redirects[] = ['url' => $url, 'status' => $status, 'location' => $next];
             $url = $next;
             continue;
         }
 
         $headers = [];
-        foreach (['content-type', 'x-robots-tag', 'cache-control', 'age', 'x-cache', 'cf-cache-status', 'x-litespeed-cache', 'x-cache-status', 'server', 'link'] as $name) {
+        foreach (['content-type', 'content-encoding', 'x-robots-tag', 'x-redirect-by', 'vary', 'cache-control', 'age', 'x-cache', 'cf-cache-status', 'x-litespeed-cache', 'x-cache-status', 'server', 'link'] as $name) {
             $value = wp_remote_retrieve_header($response, $name);
             if ($value !== '' && $value !== []) {
                 $headers[$name] = is_array($value) ? implode(', ', $value) : $value;
@@ -229,7 +273,7 @@ function ai_bridge_page_facts($html, $base_url)
     $facts = [
         'title' => null, 'description' => null, 'robots' => null, 'canonical' => null,
         'h1' => [], 'hreflang' => [], 'open_graph' => [], 'json_ld_types' => [],
-        'images_without_alt' => 0, 'links' => ['internal' => 0, 'external' => 0],
+        'images_total' => 0, 'images_without_alt' => 0, 'images_empty_alt' => 0, 'links' => ['internal' => 0, 'external' => 0],
     ];
     if (trim($html) === '' || !class_exists('DOMDocument')) {
         return $facts;
@@ -255,7 +299,7 @@ function ai_bridge_page_facts($html, $base_url)
     $facts['description'] = $attr('//meta[' . sprintf($lower, '@name') . '="description"]', 'content');
     $facts['robots'] = $attr('//meta[' . sprintf($lower, '@name') . '="robots"]', 'content');
     $canonical = $attr('//link[' . sprintf($lower, '@rel') . '="canonical"]', 'href');
-    $facts['canonical'] = $canonical === null ? null : WP_Http::make_absolute_url($canonical, $base_url);
+    $facts['canonical'] = ($canonical === null || $canonical === '') ? null : WP_Http::make_absolute_url($canonical, $base_url);
 
     foreach ($xpath->query('//h1') as $h1) {
         if (count($facts['h1']) < 5) {
@@ -300,8 +344,11 @@ function ai_bridge_page_facts($html, $base_url)
     $facts['json_ld_types'] = array_values(array_unique($types));
 
     foreach ($xpath->query('//img') as $img) {
+        $facts['images_total']++;
         if (!$img->hasAttribute('alt')) {
             $facts['images_without_alt']++;
+        } elseif (trim($img->getAttribute('alt')) === '') {
+            $facts['images_empty_alt']++;
         }
     }
     $base_host = strtolower((string) wp_parse_url($base_url, PHP_URL_HOST));

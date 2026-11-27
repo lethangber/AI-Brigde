@@ -132,6 +132,9 @@ class AI_Bridge_Server
         if ($tool === null) {
             return self::error($id, -32602, 'Unknown tool: ' . $name);
         }
+        if (method_exists('AI_Bridge_Auth', 'is_tool_disabled') && AI_Bridge_Auth::is_tool_disabled($name)) {
+            return self::result($id, self::tool_failure(sprintf('The %s tool is disabled on this site.', $name)));
+        }
         if (!AI_Bridge_Auth::has_scope($tool['scope'])) {
             return self::result($id, self::tool_failure(sprintf('This connection cannot call %s: it needs the "%s" scope.', $name, $tool['scope'])));
         }

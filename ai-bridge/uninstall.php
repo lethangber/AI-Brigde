@@ -30,7 +30,7 @@ function ai_bridge_uninstall_site()
         @rmdir($backup_dir);
     }
 
-    foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities'] as $option) {
+    foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities', 'ai_bridge_disable_php_exec', 'ai_bridge_disable_wp_cli'] as $option) {
         delete_option($option);
     }
 

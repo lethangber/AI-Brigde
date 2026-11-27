@@ -44,17 +44,35 @@ class AI_Bridge_Connect
             'secure' => AI_Bridge_Auth::transport_is_secure(),
             'publicHttps' => is_ssl() && !preg_match('/(^localhost$|\.(localhost|test|local)$|^127\.)/', (string) wp_parse_url(home_url(), PHP_URL_HOST)),
             'i18n' => [
+                'universalLabel' => __('Any AI app (one prompt for all)', 'ai-bridge'),
                 'checking' => __('Checking…', 'ai-bridge'),
                 'connected' => __('Connected. The server accepted your credential.', 'ai-bridge'),
                 'connectedAlt' => __('Connected via X-AI-Bridge-Token. Your host strips the Authorization header — configuration below has been switched to X-AI-Bridge-Token.', 'ai-bridge'),
                 'copied' => __('Copied', 'ai-bridge'),
                 'selected' => __('Text selected — press Ctrl+C / Cmd+C', 'ai-bridge'),
+                'statusOff' => __('The server is off. Turn it on in Status above before connecting.', 'ai-bridge'),
+                'statusHttps' => __('HTTPS is required. Enable HTTPS before connecting.', 'ai-bridge'),
+                'statusReadySecret' => __('Your credential is ready. Test it, then copy the configuration into your app.', 'ai-bridge'),
+                'statusOauth' => __('Follow the instructions below. Your app will open WordPress so you can sign in and approve access.', 'ai-bridge'),
+                'statusCreate' => __('Create a credential below. Then we will show your app’s configuration.', 'ai-bridge'),
+                'universalIntro' => __('Paste this prompt into any AI app that can use MCP. The app finds its own section and configures itself; apps in a browser tell you the steps instead.', 'ai-bridge'),
+                'publicHttpsNote' => __(' This tool connects from the internet, so it cannot reach this site until the site is on public HTTPS.', 'ai-bridge'),
+                'serverUrlLabel' => __('Server URL:', 'ai-bridge'),
+                'refusedPrefix' => __('Connection refused (HTTP %s). ', 'ai-bridge'),
+                'refused401' => __('The credential may be invalid, expired, or the host may be stripping the Authorization header.', 'ai-bridge'),
+                'refused403' => __('Check HTTPS, account permissions and security plugins.', 'ai-bridge'),
+                'refused503' => __('Turn on the AI Bridge server.', 'ai-bridge'),
+                'refusedOther' => __('Check the endpoint and server logs.', 'ai-bridge'),
+                'timeout' => __('The server took too long. Check hosting and firewall settings.', 'ai-bridge'),
+                'networkError' => __('Could not read the server response. Check the endpoint, firewall and server logs.', 'ai-bridge'),
             ],
         ];
         $post_url = admin_url('admin-post.php');
+        $network_context = class_exists('AI_Bridge_Admin') && method_exists('AI_Bridge_Admin', 'is_network_context') && AI_Bridge_Admin::is_network_context();
         $app_passwords_ok = function_exists('wp_is_application_passwords_available_for_user') && wp_is_application_passwords_available_for_user(wp_get_current_user());
         ?>
         <div class="aib-connect">
+        <div class="aib-connect-top">
         <div class="aib-card">
             <h2><span class="aib-step">1</span><?php esc_html_e('Choose your AI app', 'ai-bridge'); ?></h2>
             <p><?php esc_html_e('Keep "Any AI app" to get one prompt that works in every app, or pick an app for its exact configuration.', 'ai-bridge'); ?></p>
@@ -70,6 +88,7 @@ class AI_Bridge_Connect
                 <button type="button" class="aib-method" data-method="app-password"><strong><?php esc_html_e('Application Password', 'ai-bridge'); ?></strong><?php esc_html_e('WordPress\'s built-in credential. Always has full access.', 'ai-bridge'); ?></button>
             </div>
         </div>
+        </div>
         <div class="aib-card">
             <h2><span class="aib-step">3</span><?php esc_html_e('Connect', 'ai-bridge'); ?></h2>
             <p id="aib-status" class="aib-feedback" role="status" aria-live="polite"></p>
@@ -77,6 +96,7 @@ class AI_Bridge_Connect
             <form id="aib-form-token" method="post" action="<?php echo esc_url($post_url); ?>" hidden>
                 <input type="hidden" name="action" value="ai_bridge_create_token">
                 <input type="hidden" name="tool" value="">
+                <?php if ($network_context) : ?><input type="hidden" name="network" value="1"><?php endif; ?>
                 <?php wp_nonce_field('ai_bridge_create_token'); ?>
                 <table class="form-table" role="presentation">
                     <tr>
@@ -104,6 +124,7 @@ class AI_Bridge_Connect
             <form id="aib-form-app-password" method="post" action="<?php echo esc_url($post_url); ?>" hidden>
                 <input type="hidden" name="action" value="ai_bridge_create_app_password">
                 <input type="hidden" name="tool" value="">
+                <?php if ($network_context) : ?><input type="hidden" name="network" value="1"><?php endif; ?>
                 <?php wp_nonce_field('ai_bridge_create_app_password'); ?>
                 <?php if ($app_passwords_ok) : ?>
                     <p><?php esc_html_e('Creates an Application Password for your account. Revoke it under Users → Profile.', 'ai-bridge'); ?></p>

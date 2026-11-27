@@ -221,16 +221,20 @@ class AI_Bridge_Store
         return $row;
     }
 
+    /**
+     * @return bool Whether the client row was inserted.
+     */
     public static function insert_client($id, array $client)
     {
         global $wpdb;
-        $wpdb->insert(self::clients_table(), [
+        $inserted = $wpdb->insert(self::clients_table(), [
             'id' => (string) $id,
             'name' => (string) ($client['name'] ?? ''),
             'redirect_uris' => wp_json_encode(array_values((array) ($client['redirect_uris'] ?? []))),
             'created' => (int) ($client['created'] ?? time()),
             'last_used' => (int) ($client['last_used'] ?? 0),
         ]);
+        return $inserted !== false;
     }
 
     public static function touch_client($id, $time)

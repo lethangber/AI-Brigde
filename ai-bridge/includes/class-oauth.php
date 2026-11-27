@@ -151,7 +151,7 @@ class AI_Bridge_OAuth
         }
 
         // Registration is open by design, so it must not let anyone grow the options table without limit.
-        $ip_key = 'ai_bridge_reg_' . md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $ip_key = 'ai_bridge_reg_' . md5(AI_Bridge_Auth::client_ip());
         $count = (int) get_transient($ip_key);
         if ($count >= self::REGISTRATIONS_PER_HOUR) {
             return self::token_error('too_many_requests', 'Too many registrations. Try again later.', 429);
@@ -169,10 +169,15 @@ class AI_Bridge_OAuth
         }
 
         $name = $request->get_param('client_name');
-        $name = is_string($name) && $name !== '' ? substr(sanitize_text_field($name), 0, 100) : 'MCP client';
+        $name = is_string($name) && $name !== ''
+            ? (function_exists('mb_strcut') ? mb_strcut(sanitize_text_field($name), 0, 100, 'UTF-8') : substr(sanitize_text_field($name), 0, 100))
+            : 'MCP client';
         $id = 'aib_c_' . bin2hex(random_bytes(16));
 
-        AI_Bridge_Store::insert_client($id, ['name' => $name, 'redirect_uris' => $uris, 'created' => time()]);
+        $saved = AI_Bridge_Store::insert_client($id, ['name' => $name, 'redirect_uris' => $uris, 'created' => time()]);
+        if (!$saved) {
+            return self::token_error('server_error', 'Could not store the OAuth client.', 500);
+        }
         AI_Bridge_Store::trim_clients(self::MAX_CLIENTS);
 
         return new WP_REST_Response([
@@ -399,7 +404,7 @@ code{word-break:break-all}
         if (function_exists('get_transient') && function_exists('set_transient')) {
             $limit = function_exists('apply_filters') ? (int) apply_filters('ai_bridge_token_rate_limit', self::TOKEN_REQUESTS_PER_WINDOW) : self::TOKEN_REQUESTS_PER_WINDOW;
             if ($limit > 0) {
-                $ip_key = 'ai_bridge_tok_' . md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+                $ip_key = 'ai_bridge_tok_' . md5(AI_Bridge_Auth::client_ip());
                 $count = (int) get_transient($ip_key);
                 if ($count >= $limit) {
                     return self::token_error('too_many_requests', 'Too many token requests. Try again later.', 429);

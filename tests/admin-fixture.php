@@ -4,7 +4,7 @@
 define('ABSPATH', __DIR__);
 define('MINUTE_IN_SECONDS', 60);
 define('DAY_IN_SECONDS', 86400);
-define('AI_BRIDGE_VERSION', '1.4.0');
+define('AI_BRIDGE_VERSION', '1.5.0');
 define('AI_BRIDGE_DIR', dirname(__DIR__) . '/ai-bridge/');
 $tab = $argv[1] ?? 'connect';
 $now = time();
@@ -16,6 +16,9 @@ class AI_Bridge_Backup {
     }
     public static function list_exports($limit = 50) {
         return [['id' => 'db-20261123-091000-deadbeef', 'file' => '/var/www/html/wp-content/ai-bridge-backups-x/db-20261123-091000-deadbeef.sql.bak', 'time' => time() - 900, 'size' => 128400]];
+    }
+    public static function preview($id) {
+        return ['binary' => false, 'too_large' => false, 'identical' => false, 'diff' => "  <?php\n- return 2;\n+ return 1;"];
     }
 }
 

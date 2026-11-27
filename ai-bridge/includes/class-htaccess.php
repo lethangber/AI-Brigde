@@ -192,20 +192,24 @@ class AI_Bridge_Htaccess
     public static function probe()
     {
         $marker = bin2hex(random_bytes(4));
+        $mcp_headers = ['Cache-Control' => 'no-cache'];
+        if (class_exists('AI_Bridge_Auth') && method_exists('AI_Bridge_Auth', 'issue_probe_token')) {
+            $mcp_headers['X-AI-Bridge-Probe'] = AI_Bridge_Auth::issue_probe_token();
+        }
         return [
             'home' => self::status(add_query_arg('aib-probe', $marker, home_url('/'))),
-            'mcp' => self::status(add_query_arg('aib-probe', $marker, AI_Bridge_Server::url())),
+            'mcp' => self::status(add_query_arg('aib-probe', $marker, AI_Bridge_Server::url()), $mcp_headers),
         ];
     }
 
-    private static function status($url)
+    private static function status($url, array $headers = ['Cache-Control' => 'no-cache'])
     {
         // Self-signed certificates are common here, and only the status code is used.
         $response = wp_remote_get($url, [
             'timeout' => 8,
             'sslverify' => false,
             'limit_response_size' => 1024,
-            'headers' => ['Cache-Control' => 'no-cache'],
+            'headers' => $headers,
         ]);
         return is_wp_error($response) ? 0 : (int) wp_remote_retrieve_response_code($response);
     }

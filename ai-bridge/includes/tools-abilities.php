@@ -157,6 +157,9 @@ function ai_bridge_register_tool_abilities()
         if (strpos($tool['name'], 'ability_') === 0) {
             continue;
         }
+        if (method_exists('AI_Bridge_Auth', 'is_tool_disabled') && AI_Bridge_Auth::is_tool_disabled($tool['name'])) {
+            continue;
+        }
         $schema = AI_Bridge_Tools::schema($tool);
         $schema['default'] = [];
         $name = $tool['name'];
@@ -189,6 +192,9 @@ function ai_bridge_run_tool_as_ability($name, array $input)
     $tool = AI_Bridge_Tools::get($name);
     if ($tool === null) {
         return new WP_Error('unknown_tool', 'Unknown tool: ' . $name);
+    }
+    if (method_exists('AI_Bridge_Auth', 'is_tool_disabled') && AI_Bridge_Auth::is_tool_disabled($name)) {
+        return new WP_Error('tool_disabled', sprintf('The %s tool is disabled on this site.', $name));
     }
     $user = wp_get_current_user();
     $context = ['token_id' => 'abilities', 'label' => 'Abilities API: ' . $user->user_login, 'scope' => 'full', 'user_id' => (int) $user->ID];

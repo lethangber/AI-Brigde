@@ -55,9 +55,16 @@ class AI_Bridge_Paths
         if (AI_Bridge_Backup::is_backup_path($path)) {
             return true;
         }
-        return in_array($name, ['wp-config.php', '.htpasswd', 'auth.json', 'id_rsa'], true)
-            || strpos($name, '.env') === 0
-            || (bool) preg_match('/\.(pem|key|p12|pfx)$/', $name);
+        if (in_array($name, ['wp-config.php', 'local-config.php', '.htpasswd', 'auth.json', 'id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', '.netrc', '.npmrc', '.pgpass', '.my.cnf'], true)) {
+            return true;
+        }
+        if (strpos($name, '.env') === 0 || (strpos($name, 'wp-config') === 0 && $name !== 'wp-config-sample.php')) {
+            return true;
+        }
+        if (preg_match('/^(credentials|service[-_]?account).*\.json$/', $name)) {
+            return true;
+        }
+        return (bool) preg_match('/\.(pem|key|p12|pfx|kdbx|jks|sql|sql\.gz)$/', $name);
     }
 
     public static function is_protected_dir($path)

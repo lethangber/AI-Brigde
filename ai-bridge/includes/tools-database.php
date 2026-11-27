@@ -27,6 +27,15 @@ function ai_bridge_register_database_tools()
     AI_Bridge_Tools::add('db_export', 'full', 'Dump tables to a .sql file in the private backup folder. Returns its path.', [
         'tables' => ['type' => 'array', 'items' => ['type' => 'string'], 'minItems' => 1],
     ], ['tables'], 'ai_bridge_db_export');
+
+    AI_Bridge_Tools::add('db_search_replace', 'full', 'Serialized-safe search and replace across database tables (handles PHP serialized arrays and nested structures safely without WP-CLI). Defaults to dry_run=true; call db_export before running with dry_run=false.', [
+        'tables' => ['type' => 'array', 'items' => ['type' => 'string'], 'minItems' => 1],
+        'search' => ['type' => 'string', 'minLength' => 1],
+        'replace' => ['type' => 'string'],
+        'dry_run' => ['type' => 'boolean', 'description' => 'Preview counts and sample changes without writing. Default true.'],
+        'case_insensitive' => ['type' => 'boolean', 'description' => 'Match case-insensitively. Default false.'],
+        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50000, 'description' => 'Maximum rows to scan per table. Default 10000.'],
+    ], ['tables', 'search', 'replace'], 'ai_bridge_db_search_replace', true);
 }
 
 /**
@@ -84,7 +93,13 @@ function ai_bridge_sql_is_read_only($sql)
 function ai_bridge_sql_is_destructive($sql)
 {
     $skeleton = ai_bridge_sql_skeleton($sql);
-    if (preg_match('/^(DROP|TRUNCATE)\b/i', $skeleton)) {
+    if (preg_match('/^(DROP|TRUNCATE|RENAME)\b/i', $skeleton)) {
+        return true;
+    }
+    if (preg_match('/^ALTER\s+TABLE\b.*\bDROP\b/is', $skeleton)) {
+        return true;
+    }
+    if (preg_match('/^WITH\b.*\b(DELETE|UPDATE)\b/is', $skeleton) && !preg_match('/\bWHERE\b/i', $skeleton)) {
         return true;
     }
     return preg_match('/^(DELETE|UPDATE)\b/i', $skeleton) && !preg_match('/\bWHERE\b/i', $skeleton);
@@ -265,6 +280,29 @@ function ai_bridge_db_export($args)
     };
 
     $total = 0;
+    $in_snapshot = false;
+    $suppress = $wpdb->suppress_errors(true);
+    if ($wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') !== false && $wpdb->query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') !== false) {
+        $in_snapshot = true;
+    } elseif ($wpdb->query('START TRANSACTION READ ONLY') !== false) {
+        $in_snapshot = true;
+    }
+    $wpdb->suppress_errors($suppress);
+
+    $format_row = static function (array $row, array $binary_flags) use ($wpdb) {
+        $values = [];
+        foreach (array_values($row) as $idx => $value) {
+            if ($value === null) {
+                $values[] = 'NULL';
+            } elseif (!empty($binary_flags[$idx]) && $value !== '') {
+                $values[] = '0x' . bin2hex((string) $value);
+            } else {
+                $values[] = "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
+            }
+        }
+        return '(' . implode(',', $values) . ')';
+    };
+
     try {
         $write_line("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n");
         foreach ($quoted as $table) {
@@ -273,6 +311,20 @@ function ai_bridge_db_export($args)
                 throw new RuntimeException($wpdb->last_error ?: 'SHOW CREATE TABLE failed for ' . $table);
             }
             $write_line("\nDROP TABLE IF EXISTS {$table};\n" . $create[1] . ";\n");
+
+            $cols = $wpdb->get_results("SHOW COLUMNS FROM {$table}", ARRAY_A) ?: [];
+            $binary_flags = array_map(static function ($col) {
+                return (bool) preg_match('/\b(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit)\b/i', (string) ($col['Type'] ?? ''));
+            }, $cols);
+
+            $batch = [];
+            $flush_batch = static function () use (&$batch, $table, $write_line) {
+                if (!$batch) {
+                    return;
+                }
+                $write_line("INSERT INTO {$table} VALUES " . implode(',', $batch) . ";\n");
+                $batch = [];
+            };
 
             // Use primary-key cursor pagination when a single integer PK exists to avoid O(N^2) OFFSET scans.
             $pk_col = ai_bridge_db_single_int_pk($table);
@@ -294,11 +346,11 @@ function ai_bridge_db_export($args)
                             throw new RuntimeException('Non-integer primary key value encountered in ' . $table);
                         }
                         $last_pk = $pk_val;
-                        $values = array_map(static function ($value) use ($wpdb) {
-                            return $value === null ? 'NULL' : "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
-                        }, array_values($row));
-                        $write_line("INSERT INTO {$table} VALUES (" . implode(',', $values) . ");\n");
+                        $batch[] = $format_row($row, $binary_flags);
                         $total++;
+                        if (count($batch) >= 100) {
+                            $flush_batch();
+                        }
                     }
                 } while ($rows && count($rows) === 500);
             } else {
@@ -309,21 +361,28 @@ function ai_bridge_db_export($args)
                         throw new RuntimeException($wpdb->last_error);
                     }
                     foreach ($rows ?: [] as $row) {
-                        $values = array_map(static function ($value) use ($wpdb) {
-                            return $value === null ? 'NULL' : "'" . $wpdb->remove_placeholder_escape($wpdb->_real_escape($value)) . "'";
-                        }, $row);
-                        $write_line("INSERT INTO {$table} VALUES (" . implode(',', $values) . ");\n");
+                        $batch[] = $format_row($row, $binary_flags);
                         $total++;
+                        if (count($batch) >= 100) {
+                            $flush_batch();
+                        }
                     }
                     $offset += 500;
                 } while ($rows && count($rows) === 500);
             }
+            $flush_batch();
         }
         $write_line("\nSET FOREIGN_KEY_CHECKS=1;\n");
     } catch (Throwable $e) {
         fclose($handle);
         @unlink($temp);
+        if ($in_snapshot) {
+            $wpdb->query('ROLLBACK');
+        }
         return new WP_Error('export_failed', 'Database export failed: ' . $e->getMessage());
+    }
+    if ($in_snapshot) {
+        $wpdb->query('ROLLBACK');
     }
     fclose($handle);
     if (!@rename($temp, $file)) {
@@ -332,6 +391,252 @@ function ai_bridge_db_export($args)
     }
 
     return ['file' => wp_normalize_path($file), 'bytes' => filesize($file), 'rows' => $total, 'tables' => count($quoted)];
+}
+
+/**
+ * Serialized-safe recursive string replacement without instantiating PHP classes.
+ */
+function ai_bridge_recursive_replace($value, $search, $replace, $case_insensitive, &$replacements, &$skipped_objects)
+{
+    if (is_string($value)) {
+        if (function_exists('is_serialized') ? is_serialized($value) : (bool) preg_match('/^[aOsibdN]:/', $value)) {
+            $unserialized = @unserialize($value, ['allowed_classes' => [stdClass::class]]);
+            if ($unserialized !== false || $value === 'b:0;') {
+                $inner_count = 0;
+                $inner_skipped = 0;
+                $updated = ai_bridge_recursive_replace($unserialized, $search, $replace, $case_insensitive, $inner_count, $inner_skipped);
+                $skipped_objects += $inner_skipped;
+                if ($inner_skipped > 0) {
+                    // Never re-serialize incomplete PHP classes; leave the original serialized blob untouched.
+                    return $value;
+                }
+                if ($inner_count > 0) {
+                    $replacements += $inner_count;
+                    return serialize($updated);
+                }
+                return $value;
+            }
+        }
+        $count = 0;
+        $updated = $case_insensitive
+            ? str_ireplace($search, $replace, $value, $count)
+            : str_replace($search, $replace, $value, $count);
+        $replacements += $count;
+        return $updated;
+    }
+
+    if (is_array($value)) {
+        $out = [];
+        foreach ($value as $k => $v) {
+            $new_k = is_string($k)
+                ? ai_bridge_recursive_replace($k, $search, $replace, $case_insensitive, $replacements, $skipped_objects)
+                : $k;
+            $out[$new_k] = ai_bridge_recursive_replace($v, $search, $replace, $case_insensitive, $replacements, $skipped_objects);
+        }
+        return $out;
+    }
+
+    if (is_object($value)) {
+        if ($value instanceof __PHP_Incomplete_Class) {
+            $skipped_objects++;
+            return $value;
+        }
+        if ($value instanceof stdClass) {
+            foreach (get_object_vars($value) as $prop => $val) {
+                $value->$prop = ai_bridge_recursive_replace($val, $search, $replace, $case_insensitive, $replacements, $skipped_objects);
+            }
+            return $value;
+        }
+        $skipped_objects++;
+        return $value;
+    }
+
+    return $value;
+}
+
+function ai_bridge_db_single_pk($quoted_table)
+{
+    global $wpdb;
+    $indexes = $wpdb->get_results("SHOW INDEX FROM {$quoted_table} WHERE Key_name = 'PRIMARY'", ARRAY_A);
+    if (!is_array($indexes) || count($indexes) !== 1) {
+        return null;
+    }
+    $col_name = (string) ($indexes[0]['Column_name'] ?? '');
+    return $col_name !== '' ? $col_name : null;
+}
+
+function ai_bridge_db_search_replace($args)
+{
+    global $wpdb;
+
+    $search = (string) $args['search'];
+    $replace = (string) $args['replace'];
+    $dry_run = !array_key_exists('dry_run', $args) || !empty($args['dry_run']);
+    $case_insensitive = !empty($args['case_insensitive']);
+    $max_rows = max(1, min(50000, (int) ($args['limit'] ?? 10000)));
+
+    if ($search === $replace) {
+        return new WP_Error('noop_replace', 'search and replace are identical.');
+    }
+
+    $table_map = [];
+    foreach ($args['tables'] as $raw_table) {
+        $name = (string) $raw_table;
+        $quoted = ai_bridge_db_known_table($name);
+        if (is_wp_error($quoted)) {
+            return $quoted;
+        }
+        $table_map[$name] = $quoted;
+    }
+
+    if (function_exists('set_time_limit')) {
+        @set_time_limit(300);
+    }
+
+    $summary = [];
+    $samples = [];
+    $total_rows_changed = 0;
+    $total_replacements = 0;
+    $total_skipped_objects = 0;
+
+    foreach ($table_map as $table_name => $quoted) {
+        $pk_col = ai_bridge_db_single_pk($quoted);
+        if ($pk_col === null) {
+            $summary[] = ['table' => $table_name, 'skipped' => true, 'reason' => 'Table does not have a single-column PRIMARY KEY.'];
+            continue;
+        }
+        $cols = $wpdb->get_results("SHOW COLUMNS FROM {$quoted}", ARRAY_A) ?: [];
+        $text_cols = [];
+        foreach ($cols as $col) {
+            $field = (string) ($col['Field'] ?? '');
+            $type = strtolower((string) ($col['Type'] ?? ''));
+            if ($field !== '' && $field !== $pk_col && preg_match('/\b(char|varchar|tinytext|text|mediumtext|longtext|json)\b/', $type)) {
+                $text_cols[] = $field;
+            }
+        }
+        if (!$text_cols) {
+            $summary[] = ['table' => $table_name, 'rows_scanned' => 0, 'rows_changed' => 0, 'replacements' => 0];
+            continue;
+        }
+
+        $select_cols = array_merge([$pk_col], $text_cols);
+        $select_sql = implode(', ', array_map(static function ($c) {
+            return '`' . str_replace('`', '``', $c) . '`';
+        }, $select_cols));
+        $pk_quoted = '`' . str_replace('`', '``', $pk_col) . '`';
+        $is_int_pk = ai_bridge_db_single_int_pk($quoted) === $pk_col;
+
+        $scanned = 0;
+        $changed = 0;
+        $replacements = 0;
+        $skipped_objects = 0;
+        $truncated = false;
+        $last_pk = null;
+        $offset = 0;
+
+        while ($scanned < $max_rows) {
+            $batch_limit = min(500, $max_rows - $scanned);
+            if ($is_int_pk) {
+                $sql = $last_pk === null
+                    ? $wpdb->prepare("SELECT {$select_sql} FROM {$quoted} ORDER BY {$pk_quoted} ASC LIMIT %d", $batch_limit)
+                    : $wpdb->prepare("SELECT {$select_sql} FROM {$quoted} WHERE {$pk_quoted} > {$last_pk} ORDER BY {$pk_quoted} ASC LIMIT %d", $batch_limit);
+            } else {
+                $sql = $wpdb->prepare("SELECT {$select_sql} FROM {$quoted} ORDER BY {$pk_quoted} ASC LIMIT %d OFFSET %d", $batch_limit, $offset);
+            }
+            $rows = $wpdb->get_results($sql, ARRAY_A);
+            if ($wpdb->last_error !== '') {
+                return new WP_Error('sql_error', $wpdb->last_error);
+            }
+            if (!$rows) {
+                break;
+            }
+
+            foreach ($rows as $row) {
+                $scanned++;
+                $pk_val = $row[$pk_col];
+                if ($is_int_pk) {
+                    $pk_str = (string) $pk_val;
+                    if (!preg_match('/^-?\d+$/', $pk_str)) {
+                        return new WP_Error('sql_error', 'Non-integer primary key value encountered in ' . $table_name);
+                    }
+                    $last_pk = $pk_str;
+                }
+                $updates = [];
+                foreach ($text_cols as $col) {
+                    $orig = $row[$col];
+                    if (!is_string($orig) || $orig === '') {
+                        continue;
+                    }
+                    $hit = $case_insensitive ? stripos($orig, $search) !== false : strpos($orig, $search) !== false;
+                    if (!$hit) {
+                        continue;
+                    }
+                    $col_count = 0;
+                    $col_skipped = 0;
+                    $next = ai_bridge_recursive_replace($orig, $search, $replace, $case_insensitive, $col_count, $col_skipped);
+                    $skipped_objects += $col_skipped;
+                    if ($col_count > 0 && $next !== $orig) {
+                        $updates[$col] = $next;
+                        $replacements += $col_count;
+                        if (count($samples) < 20) {
+                            $cut = static function ($s) {
+                                return function_exists('mb_strcut') ? mb_strcut($s, 0, 160, 'UTF-8') : substr($s, 0, 160);
+                            };
+                            $samples[] = [
+                                'table' => $table_name,
+                                'pk' => $pk_val,
+                                'column' => $col,
+                                'replacements' => $col_count,
+                                'before' => $cut($orig),
+                                'after' => $cut($next),
+                            ];
+                        }
+                    }
+                }
+                if ($updates) {
+                    $changed++;
+                    if (!$dry_run) {
+                        $ok = $wpdb->update($table_name, $updates, [$pk_col => $pk_val]);
+                        if ($ok === false) {
+                            return new WP_Error('sql_error', $wpdb->last_error ?: 'Failed updating row in ' . $table_name);
+                        }
+                    }
+                }
+            }
+            $offset += count($rows);
+            if (count($rows) < $batch_limit) {
+                break;
+            }
+            if ($scanned >= $max_rows) {
+                $truncated = true;
+            }
+        }
+
+        $total_rows_changed += $changed;
+        $total_replacements += $replacements;
+        $total_skipped_objects += $skipped_objects;
+        $summary[] = [
+            'table' => $table_name,
+            'rows_scanned' => $scanned,
+            'rows_changed' => $changed,
+            'replacements' => $replacements,
+            'skipped_objects' => $skipped_objects,
+            'truncated' => $truncated,
+        ];
+    }
+
+    if (!$dry_run && $total_rows_changed > 0 && function_exists('wp_cache_flush')) {
+        wp_cache_flush();
+    }
+
+    return [
+        'dry_run' => $dry_run,
+        'rows_changed' => $total_rows_changed,
+        'replacements' => $total_replacements,
+        'skipped_objects' => $total_skipped_objects,
+        'tables' => $summary,
+        'samples' => $samples,
+    ];
 }
 
 /**

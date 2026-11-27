@@ -50,9 +50,9 @@ SQL queries require `full`, because database rows can expose password hashes and
 
 - **Files:** `file_list` `file_read` `file_search` `file_write` `file_edit` `file_move` `file_delete` `backup_list` `backup_restore` `debug_log_read`
 - **.htaccess:** `htaccess_read` `htaccess_write`
-- **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export`
+- **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export` `db_search_replace`
 - **Code:** `php_execute` `wp_cli` `runtime_info` `elementor_flush_css`
-- **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `term_list` `term_save` `term_delete` `media_list` `media_update` `media_upload` `media_sideload` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `plugin_update` `plugin_delete` `theme_list` `theme_install` `theme_switch` `rewrite_flush`
+- **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `term_list` `term_save` `term_delete` `media_list` `media_update` `media_upload` `media_sideload` `comment_list` `comment_update` `cron_list` `transient_delete` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `plugin_update` `plugin_delete` `theme_list` `theme_install` `theme_switch` `rewrite_flush`
 - **Site checks:** `cache_clear` `page_check`
 - **Abilities** (WordPress 6.9+): `ability_list` `ability_get` `ability_run`
 
@@ -60,7 +60,7 @@ Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Br
 
 ## Safeguards
 
-- The server is off until an administrator turns it on. Add `define('AI_BRIDGE_DISABLE', true);` to wp-config.php to force it off.
+- The server is off until an administrator turns it on. Add `define('AI_BRIDGE_DISABLE', true);` to wp-config.php to force it off, or `AI_BRIDGE_DISABLE_PHP_EXEC` / `AI_BRIDGE_DISABLE_WP_CLI` (also available in **Settings**) to disable arbitrary code execution even for Full tokens.
 - Only token hashes are stored. Tokens can expire and be revoked, and they work only on the MCP route.
 - HTTPS is required, except on local sites.
 - File tools back up before changing or deleting a file (kept 14 days) and refuse PHP with a syntax error.
@@ -91,6 +91,13 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 - `cache_clear` does not reach host or CDN caches (Cloudflare, Varnish) unless a supported plugin manages them.
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.5.0
+
+- **P0 bugfixes & protocol hardening:** Self-probes from PHP/`.htaccess` verification now send a single-use `X-AI-Bridge-Probe` token so they no longer pollute `auth_failed` logs or trigger loopback rate-limit false rollbacks; enforce `ai_bridge_content_allows_taxonomy()` on `post_save` `terms`; set `additionalProperties: false` on MCP tool schemas and add full MCP `idempotentHint`/`openWorldHint` annotations; preserve Multisite Network Admin context across form POST redirects; verify DB inserts on OAuth client registration; exclude `ai-bridge/*` from `site_info.abilities` count; handle empty canonical `href=""` and disallow non-HTTP redirect schemes in `page_check`; use UTF-8-safe `mb_strcut` truncation across logger, auth and search.
+- **Security & reliability hardening:** Context-aware audit log redaction for sensitive `option_set` values, secret `file_edit` payloads, `wp_cli` secret flags and `media_upload` base64; expand `AI_Bridge_Paths::is_secret()` (SSH keys, `wp-config*.php*`, `.netrc`, `credentials*.json`, `.sql` dumps) and make `is_backup_path()` case-insensitive; validate paths and write atomically in `backup_restore`; add `AI_Bridge_Auth::client_ip()` with `ai_bridge_client_ip` filter for reverse-proxy deployments; cap `media_sideload` download size with `ai_bridge_max_upload_bytes`; prune backup and `cache` directories in `file_search`; upgrade `db_export` with `REPEATABLE READ` snapshot, batched multi-row `INSERT`s and hex `0x...` BLOB literals; detect `ALTER TABLE ... DROP`, `RENAME TABLE` and `WITH ... DELETE/UPDATE` in destructive SQL checks.
+- **New tools & integrations:** Serialized-safe `db_search_replace` (defaults to `dry_run: true`, handles nested arrays and `stdClass` while safely skipping custom class objects); `cron_list`, `transient_delete`, `comment_list`, `comment_update`; expand `cache_clear` and `site_info.integrations.cache` with Cloudflare, Kinsta Cache, WP Engine and Cache Enabler.
+- **Full-width backend & UX:** Redesign wp-admin to a full-width fluid layout with responsive 2-column grids for Connect steps and Settings; add **Execution restrictions** card (`php_execute` / `wp_cli` toggles + `wp-config.php` constants); add inline **Preview diff** for file backups and **Download** for database exports on the Backups tab; add CSP-safe confirmation prompts (`assets/admin.js`) for destructive actions; complete `connect.js` i18n and ship `languages/ai-bridge.pot`.
 
 ## 1.4.0
 

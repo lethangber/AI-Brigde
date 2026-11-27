@@ -64,6 +64,56 @@ class AI_Bridge_Auth
         return (bool) apply_filters('ai_bridge_allow_insecure_transport', false);
     }
 
+    public static function client_ip()
+    {
+        $ip = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '';
+        if (function_exists('apply_filters')) {
+            $ip = (string) apply_filters('ai_bridge_client_ip', $ip);
+        }
+        return substr(trim($ip), 0, 45);
+    }
+
+    public static function is_tool_disabled($name)
+    {
+        $disabled = false;
+        if ($name === 'php_execute') {
+            $disabled = (defined('AI_BRIDGE_DISABLE_PHP_EXEC') && AI_BRIDGE_DISABLE_PHP_EXEC)
+                || (function_exists('get_option') && get_option('ai_bridge_disable_php_exec') === '1');
+        } elseif ($name === 'wp_cli') {
+            $disabled = (defined('AI_BRIDGE_DISABLE_WP_CLI') && AI_BRIDGE_DISABLE_WP_CLI)
+                || (function_exists('get_option') && get_option('ai_bridge_disable_wp_cli') === '1');
+        }
+        if (function_exists('apply_filters')) {
+            $disabled = (bool) apply_filters('ai_bridge_tool_disabled', $disabled, $name);
+        }
+        return $disabled;
+    }
+
+    public static function issue_probe_token()
+    {
+        $token = bin2hex(random_bytes(12));
+        if (function_exists('set_transient')) {
+            set_transient('ai_bridge_probe_' . self::hash($token), '1', 30);
+        }
+        return $token;
+    }
+
+    public static function is_valid_probe(WP_REST_Request $request)
+    {
+        $token = trim((string) $request->get_header('x_ai_bridge_probe'));
+        if ($token === '' || !function_exists('get_transient')) {
+            return false;
+        }
+        $key = 'ai_bridge_probe_' . self::hash($token);
+        if (get_transient($key) === '1') {
+            if (function_exists('delete_transient')) {
+                delete_transient($key);
+            }
+            return true;
+        }
+        return false;
+    }
+
     /**
      * @return true|WP_Error
      */
@@ -75,6 +125,11 @@ class AI_Bridge_Auth
         }
         if (!self::transport_is_secure()) {
             return new WP_Error('ai_bridge_https_required', 'AI Bridge requires HTTPS.', ['status' => 403]);
+        }
+
+        // Internal loopback health probe from PHP/.htaccess verification: return 401 without polluting logs or rate limits.
+        if (self::is_valid_probe($request)) {
+            return self::unauthorized();
         }
 
         $origin_error = self::check_origin($request);
@@ -217,9 +272,10 @@ class AI_Bridge_Auth
     public static function create($label, $scope, $user_id, $expires_at = 0)
     {
         $token = 'aib_' . bin2hex(random_bytes(32));
+        $trimmed_label = function_exists('mb_strcut') ? mb_strcut((string) $label, 0, 191, 'UTF-8') : substr((string) $label, 0, 191);
         $id = AI_Bridge_Store::insert_credential([
             'kind' => 'token',
-            'label' => substr((string) $label, 0, 191),
+            'label' => $trimmed_label,
             'scope' => isset(self::SCOPES[$scope]) ? $scope : 'read',
             'user_id' => (int) $user_id,
             'token_hash' => self::hash($token),
@@ -250,14 +306,14 @@ class AI_Bridge_Auth
         if ($limit <= 0) {
             return false;
         }
-        $key = 'ai_bridge_auth_fail_' . md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $key = 'ai_bridge_auth_fail_' . md5(self::client_ip());
         return (int) get_transient($key) >= $limit;
     }
 
     private static function record_auth_failure($reason)
     {
         if (function_exists('get_transient') && function_exists('set_transient')) {
-            $ip_hash = md5((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+            $ip_hash = md5(self::client_ip());
             $fail_key = 'ai_bridge_auth_fail_' . $ip_hash;
             set_transient($fail_key, (int) get_transient($fail_key) + 1, self::AUTH_WINDOW_SECONDS);
 

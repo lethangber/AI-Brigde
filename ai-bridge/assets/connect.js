@@ -114,7 +114,7 @@
   ];
 
   // Not an app: one prompt with every app's configuration, so any agent can set itself up.
-  var UNIVERSAL = { id: 'any', label: 'Any AI app (one prompt for all)', universal: true };
+  var UNIVERSAL = { id: 'any', label: i18n.universalLabel || 'Any AI app (one prompt for all)', universal: true };
   var PLACEHOLDER = '<AUTHORIZATION>';
 
   function $(id) { return document.getElementById(id); }
@@ -201,11 +201,11 @@
     var blocked = data.enabled === false || data.secure === false;
     $('aib-status').dataset.state = blocked ? 'error' : '';
     $('aib-status').textContent = data.enabled === false
-      ? 'The server is off. Turn it on in Status above before connecting.'
-      : data.secure === false ? 'HTTPS is required. Enable HTTPS before connecting.'
-      : hasSecret ? 'Your credential is ready. Test it, then copy the configuration into your app.'
-      : state.method === 'oauth' ? 'Follow the instructions below. Your app will open WordPress so you can sign in and approve access.'
-      : 'Create a credential below. Then we will show your app’s configuration.';
+      ? (i18n.statusOff || 'The server is off. Turn it on in Status above before connecting.')
+      : data.secure === false ? (i18n.statusHttps || 'HTTPS is required. Enable HTTPS before connecting.')
+      : hasSecret ? (i18n.statusReadySecret || 'Your credential is ready. Test it, then copy the configuration into your app.')
+      : state.method === 'oauth' ? (i18n.statusOauth || 'Follow the instructions below. Your app will open WordPress so you can sign in and approve access.')
+      : (i18n.statusCreate || 'Create a credential below. Then we will show your app’s configuration.');
     show($('aib-form-token'), state.method === 'token' && !hasSecret);
     show($('aib-form-app-password'), state.method === 'app-password' && !hasSecret);
     show($('aib-once'), !!hasSecret);
@@ -222,14 +222,14 @@
     var header = hasSecret ? secret.header : '';
     if (tool.universal) {
       show($('aib-manual-box'), false);
-      $('aib-intro').textContent = 'Paste this prompt into any AI app that can use MCP. The app finds its own section and configures itself; apps in a browser tell you the steps instead.';
+      $('aib-intro').textContent = i18n.universalIntro || 'Paste this prompt into any AI app that can use MCP. The app finds its own section and configures itself; apps in a browser tell you the steps instead.';
       $('aib-prompt').textContent = buildUniversalPrompt(header);
       show($('aib-prompt-warning'), !!header);
       return;
     }
     if (tool.web) {
-      $('aib-intro').textContent = tool.web.steps + (data.publicHttps ? '' : ' This tool connects from the internet, so it cannot reach this site until the site is on public HTTPS.');
-      $('aib-where').textContent = 'Server URL:';
+      $('aib-intro').textContent = tool.web.steps + (data.publicHttps ? '' : (i18n.publicHttpsNote || ' This tool connects from the internet, so it cannot reach this site until the site is on public HTTPS.'));
+      $('aib-where').textContent = i18n.serverUrlLabel || 'Server URL:';
       $('aib-snippet').textContent = url;
       return;
     }
@@ -286,18 +286,19 @@
           render();
           result.textContent = i18n.connectedAlt || 'Connected via X-AI-Bridge-Token. Your host strips the Authorization header — configuration below has been switched to X-AI-Bridge-Token.';
         } else {
-          result.textContent = 'Connection refused (HTTP 401). The credential may be invalid, expired, or the host may be stripping the Authorization header.';
+          result.textContent = (i18n.refusedPrefix || 'Connection refused (HTTP %s). ').replace('%s', '401') +
+            (i18n.refused401 || 'The credential may be invalid, expired, or the host may be stripping the Authorization header.');
         }
       } else {
-        result.textContent = 'Connection refused (HTTP ' + response.status + '). ' +
-          (response.status === 401 ? 'The credential may be invalid, expired, or the host may be stripping the Authorization header.' :
-            response.status === 403 ? 'Check HTTPS, account permissions and security plugins.' :
-              response.status === 503 ? 'Turn on the AI Bridge server.' : 'Check the endpoint and server logs.');
+        result.textContent = (i18n.refusedPrefix || 'Connection refused (HTTP %s). ').replace('%s', String(response.status)) +
+          (response.status === 401 ? (i18n.refused401 || 'The credential may be invalid, expired, or the host may be stripping the Authorization header.') :
+            response.status === 403 ? (i18n.refused403 || 'Check HTTPS, account permissions and security plugins.') :
+              response.status === 503 ? (i18n.refused503 || 'Turn on the AI Bridge server.') : (i18n.refusedOther || 'Check the endpoint and server logs.'));
       }
     } catch (error) {
       if (state.method === method) result.textContent = error.name === 'AbortError'
-        ? 'The server took too long. Check hosting and firewall settings.'
-        : 'Could not read the server response. Check the endpoint, firewall and server logs.';
+        ? (i18n.timeout || 'The server took too long. Check hosting and firewall settings.')
+        : (i18n.networkError || 'Could not read the server response. Check the endpoint, firewall and server logs.');
     } finally {
       clearTimeout(timeout);
       testing = false;

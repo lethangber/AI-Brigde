@@ -44,6 +44,20 @@ class AI_Bridge_Logger
         ) {$charset};");
     }
 
+    private static function cut($text, $bytes)
+    {
+        $text = (string) $text;
+        return function_exists('mb_strcut') ? mb_strcut($text, 0, $bytes, 'UTF-8') : substr($text, 0, $bytes);
+    }
+
+    private static function ip()
+    {
+        if (class_exists('AI_Bridge_Auth') && method_exists('AI_Bridge_Auth', 'client_ip')) {
+            return AI_Bridge_Auth::client_ip();
+        }
+        return isset($_SERVER['REMOTE_ADDR']) ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45) : '';
+    }
+
     /**
      * @return int Row id, or 0 when the row could not be written.
      */
@@ -53,11 +67,11 @@ class AI_Bridge_Logger
         $context = AI_Bridge_Auth::context();
         $wpdb->insert(self::table(), [
             'created_at' => gmdate('Y-m-d H:i:s'),
-            'connection' => $context ? (string) $context['label'] : '',
+            'connection' => $context ? self::cut((string) $context['label'], 191) : '',
             'user_id' => $context ? (int) $context['user_id'] : 0,
-            'ip' => isset($_SERVER['REMOTE_ADDR']) ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45) : '',
-            'tool' => $tool,
-            'arguments' => wp_json_encode(self::summarize($arguments)),
+            'ip' => self::ip(),
+            'tool' => self::cut((string) $tool, 64),
+            'arguments' => wp_json_encode(self::summarize($arguments, (string) $tool)),
             'status' => 'running',
         ]);
         return (int) $wpdb->insert_id;
@@ -69,7 +83,7 @@ class AI_Bridge_Logger
         if ($id > 0) {
             $wpdb->update(
                 self::table(),
-                ['status' => $status, 'message' => substr((string) $message, 0, 2000), 'duration_ms' => (int) $duration_ms],
+                ['status' => $status, 'message' => self::cut($message, 2000), 'duration_ms' => (int) $duration_ms],
                 ['id' => $id],
             );
         }
@@ -81,13 +95,13 @@ class AI_Bridge_Logger
         $context = AI_Bridge_Auth::context();
         $wpdb->insert(self::table(), [
             'created_at' => gmdate('Y-m-d H:i:s'),
-            'connection' => $context ? (string) $context['label'] : 'anonymous',
+            'connection' => $context ? self::cut((string) $context['label'], 191) : 'anonymous',
             'user_id' => $context ? (int) $context['user_id'] : 0,
-            'ip' => isset($_SERVER['REMOTE_ADDR']) ? substr((string) $_SERVER['REMOTE_ADDR'], 0, 45) : '',
-            'tool' => substr((string) $tool, 0, 64),
-            'arguments' => wp_json_encode(self::summarize($arguments)),
+            'ip' => self::ip(),
+            'tool' => self::cut((string) $tool, 64),
+            'arguments' => wp_json_encode(self::summarize($arguments, (string) $tool)),
             'status' => substr((string) $status, 0, 16),
-            'message' => substr((string) $message, 0, 2000),
+            'message' => self::cut($message, 2000),
             'duration_ms' => 0,
         ]);
         return (int) $wpdb->insert_id;
@@ -170,17 +184,61 @@ class AI_Bridge_Logger
         $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE created_at < %s", $cutoff));
     }
 
-    private static function summarize(array $arguments)
+    public static function summarize(array $arguments, $tool = '')
     {
+        if ($tool === 'option_set' && isset($arguments['name']) && preg_match('/pass|secret|token|key|auth|salt|nonce|cred|private/i', (string) $arguments['name'])) {
+            $arguments['value'] = '[redacted]';
+        }
+        if ($tool === 'file_edit' && isset($arguments['path']) && class_exists('AI_Bridge_Paths') && AI_Bridge_Paths::is_secret((string) $arguments['path'])) {
+            if (array_key_exists('old_text', $arguments)) {
+                $arguments['old_text'] = '[redacted]';
+            }
+            if (array_key_exists('new_text', $arguments)) {
+                $arguments['new_text'] = '[redacted]';
+            }
+        }
+        if ($tool === 'wp_cli' && isset($arguments['args']) && is_array($arguments['args'])) {
+            $arguments['args'] = self::redact_cli_args($arguments['args']);
+        }
         foreach ($arguments as $key => $value) {
-            if (is_string($key) && preg_match('/pass|secret|token|api_?key|authorization|cookie|^code$|^content$|^sql$/i', $key)) {
+            if (is_string($key) && preg_match('/pass|secret|token|api_?key|authorization|cookie|^code$|^content(_base64)?$|^sql$/i', $key)) {
                 $arguments[$key] = '[redacted]';
             } elseif (is_array($value)) {
                 $arguments[$key] = self::summarize($value);
             } elseif (is_string($value) && strlen($value) > self::MAX_ARG_LENGTH) {
-                $arguments[$key] = substr($value, 0, self::MAX_ARG_LENGTH) . '... [' . strlen($value) . ' bytes]';
+                $arguments[$key] = self::cut($value, self::MAX_ARG_LENGTH) . '... [' . strlen($value) . ' bytes]';
             }
         }
         return $arguments;
+    }
+
+    private static function redact_cli_args(array $args)
+    {
+        $out = [];
+        $redact_next = false;
+        $is_option_update = isset($args[0], $args[1]) && strtolower((string) $args[0]) === 'option' && in_array(strtolower((string) $args[1]), ['update', 'add'], true);
+        foreach ($args as $idx => $arg) {
+            $str = (string) $arg;
+            if ($redact_next) {
+                $out[] = '[redacted]';
+                $redact_next = false;
+                continue;
+            }
+            if ($is_option_update && $idx === 3 && isset($args[2]) && preg_match('/pass|secret|token|key|auth|salt|nonce|cred|private/i', (string) $args[2])) {
+                $out[] = '[redacted]';
+                continue;
+            }
+            if (preg_match('/^(--[^=]*(?:pass|secret|token|key|auth)[^=]*)=.+$/i', $str, $m)) {
+                $out[] = $m[1] . '=[redacted]';
+                continue;
+            }
+            if (preg_match('/^--[^=]*(?:pass|secret|token|key|auth)[^=]*$/i', $str)) {
+                $out[] = $str;
+                $redact_next = true;
+                continue;
+            }
+            $out[] = strlen($str) > self::MAX_ARG_LENGTH ? self::cut($str, self::MAX_ARG_LENGTH) . '... [' . strlen($str) . ' bytes]' : $str;
+        }
+        return $out;
     }
 }

@@ -164,8 +164,14 @@ class AI_Bridge_Updater
         // An entry in no_update is what makes WordPress offer the auto-update toggle for this plugin.
         if (version_compare($release['version'], AI_BRIDGE_VERSION, '>')) {
             $transient->response[self::basename()] = $item;
+            if (isset($transient->no_update[self::basename()])) {
+                unset($transient->no_update[self::basename()]);
+            }
         } else {
             $transient->no_update[self::basename()] = $item;
+            if (isset($transient->response[self::basename()])) {
+                unset($transient->response[self::basename()]);
+            }
         }
         return $transient;
     }

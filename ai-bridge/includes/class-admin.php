@@ -31,9 +31,11 @@ class AI_Bridge_Admin
         add_action('admin_post_ai_bridge_export_log', [self::class, 'handle_export_log']);
         add_action('admin_post_ai_bridge_restore_backup', [self::class, 'handle_restore_backup']);
         add_action('admin_post_ai_bridge_delete_backup', [self::class, 'handle_delete_backup']);
+        add_action('admin_post_ai_bridge_download_backup', [self::class, 'handle_download_backup']);
         add_action('admin_post_ai_bridge_check_update', [self::class, 'handle_check_update']);
         add_action('admin_post_ai_bridge_auto_update', [self::class, 'handle_auto_update']);
         add_action('admin_post_ai_bridge_share_abilities', [self::class, 'handle_share_abilities']);
+        add_action('admin_post_ai_bridge_execution_restrictions', [self::class, 'handle_execution_restrictions']);
     }
 
     private static function capability()
@@ -41,9 +43,20 @@ class AI_Bridge_Admin
         return is_multisite() ? 'manage_network_options' : 'manage_options';
     }
 
+    public static function is_network_context()
+    {
+        if (!is_multisite()) {
+            return false;
+        }
+        if (function_exists('is_network_admin') && is_network_admin()) {
+            return true;
+        }
+        return !empty($_REQUEST['network']) && (!function_exists('is_super_admin') || is_super_admin());
+    }
+
     private static function page_url($tab = 'connect')
     {
-        $base = (function_exists('is_network_admin') && is_network_admin()) ? network_admin_url('admin.php') : admin_url('admin.php');
+        $base = (self::is_network_context() && function_exists('network_admin_url')) ? network_admin_url('admin.php') : admin_url('admin.php');
         return add_query_arg(['page' => self::PAGE, 'tab' => $tab], $base);
     }
 
@@ -93,6 +106,7 @@ class AI_Bridge_Admin
         }
         $main = AI_BRIDGE_DIR . 'ai-bridge.php';
         wp_enqueue_style('ai-bridge-admin', plugins_url('assets/admin.css', $main), [], AI_BRIDGE_VERSION);
+        wp_enqueue_script('ai-bridge-admin', plugins_url('assets/admin.js', $main), [], AI_BRIDGE_VERSION, true);
         wp_register_script('ai-bridge-connect', plugins_url('assets/connect.js', $main), [], AI_BRIDGE_VERSION, true);
     }
 
@@ -176,6 +190,20 @@ class AI_Bridge_Admin
         exit;
     }
 
+    public static function handle_execution_restrictions()
+    {
+        self::guard('ai_bridge_execution_restrictions');
+        if (!(defined('AI_BRIDGE_DISABLE_PHP_EXEC') && AI_BRIDGE_DISABLE_PHP_EXEC)) {
+            update_option('ai_bridge_disable_php_exec', !empty($_POST['disable_php_exec']) ? '1' : '0');
+        }
+        if (!(defined('AI_BRIDGE_DISABLE_WP_CLI') && AI_BRIDGE_DISABLE_WP_CLI)) {
+            update_option('ai_bridge_disable_wp_cli', !empty($_POST['disable_wp_cli']) ? '1' : '0');
+        }
+        self::set_flash('ok', __('Execution restrictions updated.', 'ai-bridge'));
+        wp_safe_redirect(self::page_url('settings'));
+        exit;
+    }
+
     public static function handle_revoke_token()
     {
         self::guard('ai_bridge_revoke_token');
@@ -242,6 +270,25 @@ class AI_Bridge_Admin
         exit;
     }
 
+    public static function handle_download_backup()
+    {
+        self::guard('ai_bridge_download_backup');
+        $id = sanitize_text_field(wp_unslash($_POST['id'] ?? ''));
+        $path = AI_Bridge_Backup::export_file_path($id);
+        if (is_wp_error($path)) {
+            self::set_flash('error', $path->get_error_message());
+            wp_safe_redirect(self::page_url('backups'));
+            exit;
+        }
+        nocache_headers();
+        header('X-Content-Type-Options: nosniff');
+        header('Content-Type: application/sql; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . basename($id) . '.sql"');
+        header('Content-Length: ' . (string) filesize($path));
+        readfile($path);
+        exit;
+    }
+
     private static function read_log_filters(array $source)
     {
         $tool = isset($source['log_tool']) ? sanitize_text_field(wp_unslash($source['log_tool'])) : '';
@@ -256,10 +303,13 @@ class AI_Bridge_Admin
     /**
      * A small form that posts one admin action.
      */
-    private static function action_form($action, $label, $type = 'secondary', array $fields = [])
+    private static function action_form($action, $label, $type = 'secondary', array $fields = [], $confirm = '')
     {
+        if (self::is_network_context() && !isset($fields['network'])) {
+            $fields['network'] = '1';
+        }
         ?>
-        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+        <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>"<?php echo $confirm !== '' ? ' data-confirm="' . esc_attr($confirm) . '"' : ''; ?>>
             <input type="hidden" name="action" value="<?php echo esc_attr($action); ?>">
             <?php foreach ($fields as $name => $value) : ?>
                 <input type="hidden" name="<?php echo esc_attr($name); ?>" value="<?php echo esc_attr($value); ?>">
@@ -298,7 +348,13 @@ class AI_Bridge_Admin
                 <div class="aib-power">
                     <span class="aib-pill <?php echo $enabled ? 'is-on' : 'is-off'; ?>" role="status"><?php echo $enabled ? esc_html__('Server on', 'ai-bridge') : esc_html__('Server off', 'ai-bridge'); ?></span>
                     <?php if (!$forced_off) : ?>
-                        <?php self::action_form('ai_bridge_toggle', $enabled ? __('Turn off', 'ai-bridge') : __('Turn on', 'ai-bridge'), $enabled ? 'secondary' : 'primary', ['enabled' => $enabled ? '' : '1', 'tab' => $tab]); ?>
+                        <?php self::action_form(
+                            'ai_bridge_toggle',
+                            $enabled ? __('Turn off', 'ai-bridge') : __('Turn on', 'ai-bridge'),
+                            $enabled ? 'secondary' : 'primary',
+                            ['enabled' => $enabled ? '' : '1', 'tab' => $tab],
+                            $enabled ? __('Turn off the AI Bridge server? Connected AI apps will stop working until you turn it back on.', 'ai-bridge') : '',
+                        ); ?>
                     <?php endif; ?>
                 </div>
             </div>
@@ -395,7 +451,13 @@ class AI_Bridge_Admin
         ?>
         <div class="aib-toolbar">
             <p class="description"><?php esc_html_e('Application Passwords are managed under Users → Profile.', 'ai-bridge'); ?></p>
-            <?php self::action_form('ai_bridge_revoke_all', __('Revoke all', 'ai-bridge'), 'secondary'); ?>
+            <?php self::action_form(
+                'ai_bridge_revoke_all',
+                __('Revoke all', 'ai-bridge'),
+                'secondary',
+                [],
+                __('Revoke every access token and OAuth connection? All connected AI apps will lose access immediately.', 'ai-bridge'),
+            ); ?>
         </div>
         <table class="widefat striped">
             <thead><tr>
@@ -456,7 +518,7 @@ class AI_Bridge_Admin
                 $export_fields[$field] = $filters[$key];
             }
         }
-        $filter_action = (function_exists('is_network_admin') && is_network_admin()) ? network_admin_url('admin.php') : admin_url('admin.php');
+        $filter_action = (self::is_network_context() && function_exists('network_admin_url')) ? network_admin_url('admin.php') : admin_url('admin.php');
         ?>
         <div class="aib-toolbar">
             <form method="get" action="<?php echo esc_url($filter_action); ?>" class="aib-filters">
@@ -485,7 +547,13 @@ class AI_Bridge_Admin
             </form>
             <div class="aib-row">
                 <?php self::action_form('ai_bridge_export_log', __('Export JSON', 'ai-bridge'), 'secondary', $export_fields); ?>
-                <?php self::action_form('ai_bridge_clear_log', __('Clear log', 'ai-bridge'), 'secondary'); ?>
+                <?php self::action_form(
+                    'ai_bridge_clear_log',
+                    __('Clear log', 'ai-bridge'),
+                    'secondary',
+                    [],
+                    __('Delete all activity log records permanently?', 'ai-bridge'),
+                ); ?>
             </div>
         </div>
         <?php
@@ -570,13 +638,59 @@ class AI_Bridge_Admin
                 </tr></thead>
                 <tbody>
                 <?php foreach ($file_backups as $row) : ?>
+                    <?php
+                    $preview = (class_exists('AI_Bridge_Backup') && method_exists('AI_Bridge_Backup', 'preview'))
+                        ? AI_Bridge_Backup::preview((string) $row['id'])
+                        : null;
+                    ?>
                     <tr>
-                        <td><code><?php echo esc_html((string) ($row['path'] ?? '')); ?></code><br><small><?php echo esc_html((string) $row['id']); ?></small></td>
+                        <td>
+                            <code><?php echo esc_html((string) ($row['path'] ?? '')); ?></code><br>
+                            <small><?php echo esc_html((string) $row['id']); ?></small>
+                            <?php if (is_array($preview)) : ?>
+                                <details class="aib-diff-details">
+                                    <summary><?php esc_html_e('Preview diff vs current file', 'ai-bridge'); ?></summary>
+                                    <?php if (!empty($preview['binary'])) : ?>
+                                        <p class="description"><?php esc_html_e('Binary file — diff preview unavailable.', 'ai-bridge'); ?></p>
+                                    <?php elseif (!empty($preview['too_large'])) : ?>
+                                        <p class="description"><?php esc_html_e('File is larger than 64 KB — diff preview omitted.', 'ai-bridge'); ?></p>
+                                    <?php elseif (!empty($preview['identical'])) : ?>
+                                        <p class="description"><?php esc_html_e('Identical to the current file on disk.', 'ai-bridge'); ?></p>
+                                    <?php else : ?>
+                                        <pre class="aib-diff"><?php
+                                        foreach (explode("\n", (string) ($preview['diff'] ?? '')) as $diff_line) {
+                                            if (strpos($diff_line, '+ ') === 0) {
+                                                echo '<span class="aib-diff-add">' . esc_html($diff_line) . '</span>';
+                                            } elseif (strpos($diff_line, '- ') === 0) {
+                                                echo '<span class="aib-diff-del">' . esc_html($diff_line) . '</span>';
+                                            } elseif (strpos($diff_line, '@@ ') === 0) {
+                                                echo '<span class="aib-diff-hunk">' . esc_html($diff_line) . '</span>';
+                                            } else {
+                                                echo '<span class="aib-diff-ctx">' . esc_html($diff_line) . '</span>';
+                                            }
+                                        }
+                                        ?></pre>
+                                    <?php endif; ?>
+                                </details>
+                            <?php endif; ?>
+                        </td>
                         <td><?php echo esc_html(wp_date('Y-m-d H:i:s', (int) ($row['time'] ?? 0))); ?></td>
                         <td><?php echo esc_html($format_bytes($row['size'] ?? 0)); ?></td>
                         <td class="aib-actions-inline">
-                            <?php self::action_form('ai_bridge_restore_backup', __('Restore', 'ai-bridge'), 'secondary', ['id' => $row['id']]); ?>
-                            <?php self::action_form('ai_bridge_delete_backup', __('Delete', 'ai-bridge'), 'link-delete', ['id' => $row['id']]); ?>
+                            <?php self::action_form(
+                                'ai_bridge_restore_backup',
+                                __('Restore', 'ai-bridge'),
+                                'secondary',
+                                ['id' => $row['id']],
+                                sprintf(__('Restore this backup over %s? The current version will be backed up first.', 'ai-bridge'), (string) ($row['path'] ?? '')),
+                            ); ?>
+                            <?php self::action_form(
+                                'ai_bridge_delete_backup',
+                                __('Delete', 'ai-bridge'),
+                                'link-delete',
+                                ['id' => $row['id']],
+                                __('Delete this backup permanently?', 'ai-bridge'),
+                            ); ?>
                         </td>
                     </tr>
                 <?php endforeach; ?>
@@ -600,7 +714,14 @@ class AI_Bridge_Admin
                         <td><?php echo esc_html(wp_date('Y-m-d H:i:s', (int) ($row['time'] ?? 0))); ?></td>
                         <td><?php echo esc_html($format_bytes($row['size'] ?? 0)); ?></td>
                         <td class="aib-actions-inline">
-                            <?php self::action_form('ai_bridge_delete_backup', __('Delete', 'ai-bridge'), 'link-delete', ['id' => $row['id']]); ?>
+                            <?php self::action_form('ai_bridge_download_backup', __('Download', 'ai-bridge'), 'secondary', ['id' => $row['id']]); ?>
+                            <?php self::action_form(
+                                'ai_bridge_delete_backup',
+                                __('Delete', 'ai-bridge'),
+                                'link-delete',
+                                ['id' => $row['id']],
+                                __('Delete this database export permanently?', 'ai-bridge'),
+                            ); ?>
                         </td>
                     </tr>
                 <?php endforeach; ?>
@@ -617,7 +738,33 @@ class AI_Bridge_Admin
         $sharing = get_option('ai_bridge_share_abilities') === '1';
         $abilities_api = function_exists('wp_register_ability');
         $skill_url = plugins_url('skill/SKILL.md', AI_BRIDGE_DIR . 'ai-bridge.php');
+        $php_forced_off = defined('AI_BRIDGE_DISABLE_PHP_EXEC') && AI_BRIDGE_DISABLE_PHP_EXEC;
+        $cli_forced_off = defined('AI_BRIDGE_DISABLE_WP_CLI') && AI_BRIDGE_DISABLE_WP_CLI;
+        $php_disabled = $php_forced_off || get_option('ai_bridge_disable_php_exec') === '1';
+        $cli_disabled = $cli_forced_off || get_option('ai_bridge_disable_wp_cli') === '1';
         ?>
+        <div class="aib-grid-2">
+        <div class="aib-card">
+            <h2><?php esc_html_e('Execution restrictions', 'ai-bridge'); ?></h2>
+            <p><?php esc_html_e('Disable arbitrary code execution tools site-wide, even for Full-access connections. You can also lock these in wp-config.php with AI_BRIDGE_DISABLE_PHP_EXEC and AI_BRIDGE_DISABLE_WP_CLI.', 'ai-bridge'); ?></p>
+            <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>">
+                <input type="hidden" name="action" value="ai_bridge_execution_restrictions">
+                <?php if (self::is_network_context()) : ?><input type="hidden" name="network" value="1"><?php endif; ?>
+                <?php wp_nonce_field('ai_bridge_execution_restrictions'); ?>
+                <div class="aib-stack">
+                    <label class="aib-check">
+                        <input type="checkbox" name="disable_php_exec" value="1"<?php echo $php_disabled ? ' checked' : ''; ?><?php echo $php_forced_off ? ' disabled' : ''; ?>>
+                        <span><strong><?php esc_html_e('Disable php_execute', 'ai-bridge'); ?></strong> &mdash; <?php esc_html_e('Block arbitrary PHP eval calls.', 'ai-bridge'); ?><?php if ($php_forced_off) : ?> <em>(<?php esc_html_e('Locked by wp-config.php', 'ai-bridge'); ?>)</em><?php endif; ?></span>
+                    </label>
+                    <label class="aib-check">
+                        <input type="checkbox" name="disable_wp_cli" value="1"<?php echo $cli_disabled ? ' checked' : ''; ?><?php echo $cli_forced_off ? ' disabled' : ''; ?>>
+                        <span><strong><?php esc_html_e('Disable wp_cli', 'ai-bridge'); ?></strong> &mdash; <?php esc_html_e('Block WP-CLI subprocess execution.', 'ai-bridge'); ?><?php if ($cli_forced_off) : ?> <em>(<?php esc_html_e('Locked by wp-config.php', 'ai-bridge'); ?>)</em><?php endif; ?></span>
+                    </label>
+                </div>
+                <?php submit_button(__('Save restrictions', 'ai-bridge'), 'primary', 'submit', false); ?>
+            </form>
+        </div>
+
         <div class="aib-card">
             <h2><?php esc_html_e('Updates', 'ai-bridge'); ?></h2>
             <p>
@@ -656,6 +803,7 @@ class AI_Bridge_Admin
                     <?php self::action_form('ai_bridge_share_abilities', $sharing ? __('Stop sharing', 'ai-bridge') : __('Share tools', 'ai-bridge'), 'secondary', ['enabled' => $sharing ? '' : '1']); ?>
                 </div>
             <?php endif; ?>
+        </div>
         </div>
         <?php
     }
