@@ -17,8 +17,46 @@ class AI_Bridge_OAuth
     const TOKEN_REQUESTS_PER_WINDOW = 60;
     const TOKEN_WINDOW_SECONDS = 600;
     const CODE_TTL = 600;
-    const ACCESS_TTL = HOUR_IN_SECONDS;
-    const REFRESH_TTL = 30 * DAY_IN_SECONDS;
+    const ACCESS_TTL = DAY_IN_SECONDS;
+    const REFRESH_TTL = 90 * DAY_IN_SECONDS;
+    const REFRESH_GRACE_SECONDS = 120;
+    const ACCESS_GRACE_SECONDS = 60;
+
+    public static function access_ttl()
+    {
+        $ttl = self::ACCESS_TTL;
+        if (function_exists('apply_filters')) {
+            $ttl = (int) apply_filters('ai_bridge_oauth_access_ttl', $ttl);
+        }
+        return max(300, $ttl);
+    }
+
+    public static function refresh_ttl()
+    {
+        $ttl = self::REFRESH_TTL;
+        if (function_exists('apply_filters')) {
+            $ttl = (int) apply_filters('ai_bridge_oauth_refresh_ttl', $ttl);
+        }
+        return max(DAY_IN_SECONDS, $ttl);
+    }
+
+    public static function refresh_grace_seconds()
+    {
+        $grace = self::REFRESH_GRACE_SECONDS;
+        if (function_exists('apply_filters')) {
+            $grace = (int) apply_filters('ai_bridge_oauth_refresh_grace', $grace);
+        }
+        return max(0, min(600, $grace));
+    }
+
+    public static function access_grace_seconds()
+    {
+        $grace = self::ACCESS_GRACE_SECONDS;
+        if (function_exists('apply_filters')) {
+            $grace = (int) apply_filters('ai_bridge_oauth_access_grace', $grace);
+        }
+        return max(0, min(300, $grace));
+    }
 
     public static function init()
     {
@@ -404,12 +442,22 @@ code{word-break:break-all}
         if (function_exists('get_transient') && function_exists('set_transient')) {
             $limit = function_exists('apply_filters') ? (int) apply_filters('ai_bridge_token_rate_limit', self::TOKEN_REQUESTS_PER_WINDOW) : self::TOKEN_REQUESTS_PER_WINDOW;
             if ($limit > 0) {
-                $ip_key = 'ai_bridge_tok_' . md5(AI_Bridge_Auth::client_ip());
-                $count = (int) get_transient($ip_key);
+                $ip_hash = md5(AI_Bridge_Auth::client_ip());
+                $ip_key = 'ai_bridge_tok_' . $ip_hash;
+                $exp_key = 'ai_bridge_tok_exp_' . $ip_hash;
+                $now = time();
+                $exp = (int) get_transient($exp_key);
+                if ($exp <= $now) {
+                    $exp = $now + self::TOKEN_WINDOW_SECONDS;
+                    set_transient($exp_key, $exp, self::TOKEN_WINDOW_SECONDS);
+                    $count = 0;
+                } else {
+                    $count = (int) get_transient($ip_key);
+                }
                 if ($count >= $limit) {
                     return self::token_error('too_many_requests', 'Too many token requests. Try again later.', 429);
                 }
-                set_transient($ip_key, $count + 1, self::TOKEN_WINDOW_SECONDS);
+                set_transient($ip_key, $count + 1, max(1, $exp - $now));
             }
         }
         switch ($request->get_param('grant_type')) {
@@ -454,6 +502,8 @@ code{word-break:break-all}
 
         $client = AI_Bridge_Store::client($stored['client_id']);
         $tokens = self::new_token_pair();
+        $access_ttl = self::access_ttl();
+        $refresh_ttl = self::refresh_ttl();
 
         $saved = AI_Bridge_Store::insert_credential([
             'kind' => 'oauth',
@@ -463,14 +513,39 @@ code{word-break:break-all}
             'client_id' => $stored['client_id'],
             'token_hash' => AI_Bridge_Auth::hash($tokens['access']),
             'refresh_hash' => AI_Bridge_Auth::hash($tokens['refresh']),
-            'expires' => time() + self::ACCESS_TTL,
-            'refresh_expires' => time() + self::REFRESH_TTL,
+            'expires' => time() + $access_ttl,
+            'refresh_expires' => time() + $refresh_ttl,
         ]);
         if ($saved === false) {
             return self::token_error('server_error', 'Could not store the OAuth credential.', 500);
         }
 
-        return self::token_response($tokens, $stored['scope']);
+        return self::token_response($tokens, $stored['scope'], $access_ttl);
+    }
+
+    private static function extract_client_id(WP_REST_Request $request)
+    {
+        $client_id = (string) $request->get_param('client_id');
+        if ($client_id !== '') {
+            return $client_id;
+        }
+        $auth = method_exists($request, 'get_header') ? (string) $request->get_header('authorization') : '';
+        if ($auth === '') {
+            foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'REDIRECT_REDIRECT_HTTP_AUTHORIZATION'] as $key) {
+                if (!empty($_SERVER[$key]) && is_string($_SERVER[$key])) {
+                    $auth = $_SERVER[$key];
+                    break;
+                }
+            }
+        }
+        if (preg_match('/^Basic\s+(\S+)$/i', trim($auth), $m)) {
+            $decoded = base64_decode($m[1], true);
+            if (is_string($decoded) && strpos($decoded, ':') !== false) {
+                $parts = explode(':', $decoded, 2);
+                return rawurldecode($parts[0]);
+            }
+        }
+        return '';
     }
 
     private static function exchange_refresh(WP_REST_Request $request)
@@ -479,32 +554,227 @@ code{word-break:break-all}
         if ($resource !== null && (!is_string($resource) || ($resource !== '' && !self::is_this_resource($resource)))) {
             return self::token_error('invalid_target', 'Unknown resource.');
         }
-        $hash = AI_Bridge_Auth::hash((string) $request->get_param('refresh_token'));
-        $client_id = (string) $request->get_param('client_id');
+        $raw_refresh = (string) $request->get_param('refresh_token');
+        if ($raw_refresh === '') {
+            return self::token_error('invalid_grant', 'The refresh token is not valid.');
+        }
+        $hash = AI_Bridge_Auth::hash($raw_refresh);
+        $client_id = self::extract_client_id($request);
         $row = AI_Bridge_Store::find_by_refresh_hash($hash);
-        if (!$row || $row['kind'] !== 'oauth' || !hash_equals($row['client_id'], $client_id) || $row['refresh_expires'] < time() || !AI_Bridge_Auth::user_is_allowed($row['user_id'])) {
+
+        if (!$row) {
+            $grace_response = self::try_refresh_grace($raw_refresh, $hash, $client_id);
+            if ($grace_response !== null) {
+                return $grace_response;
+            }
             return self::token_error('invalid_grant', 'The refresh token is not valid.');
         }
 
-        // Rotated on every use, so a stolen refresh token stops working once the real client refreshes.
-        $tokens = self::new_token_pair();
-        $rotated = AI_Bridge_Store::rotate_credential($row['id'], $hash, [
-            'token_hash' => AI_Bridge_Auth::hash($tokens['access']),
-            'refresh_hash' => AI_Bridge_Auth::hash($tokens['refresh']),
-            'expires' => time() + self::ACCESS_TTL,
-            'refresh_expires' => time() + self::REFRESH_TTL,
-        ]);
-        if (!$rotated) {
+        if ($row['kind'] !== 'oauth'
+            || ($client_id !== '' && !hash_equals($row['client_id'], $client_id))
+            || $row['refresh_expires'] < time()
+            || !AI_Bridge_Auth::user_is_allowed($row['user_id'])) {
             return self::token_error('invalid_grant', 'The refresh token is not valid.');
         }
-        return self::token_response($tokens, $row['scope']);
+
+        // Rotated on every use, with a short idempotent grace window so concurrent workers or a
+        // dropped refresh response can recover the rotated pair instead of breaking the connection.
+        $old_access_hash = (string) $row['token_hash'];
+        $tokens = self::new_token_pair();
+        $now = time();
+        $access_ttl = self::access_ttl();
+        $refresh_ttl = self::refresh_ttl();
+        $new_refresh_hash = AI_Bridge_Auth::hash($tokens['refresh']);
+        $rotated = AI_Bridge_Store::rotate_credential($row['id'], $hash, [
+            'token_hash' => AI_Bridge_Auth::hash($tokens['access']),
+            'refresh_hash' => $new_refresh_hash,
+            'expires' => $now + $access_ttl,
+            'refresh_expires' => $now + $refresh_ttl,
+        ]);
+        if (!$rotated) {
+            // Another concurrent request rotated this refresh token between our SELECT and UPDATE.
+            $grace_response = self::try_refresh_grace($raw_refresh, $hash, $client_id);
+            if ($grace_response === null) {
+                usleep(50000);
+                $grace_response = self::try_refresh_grace($raw_refresh, $hash, $client_id);
+            }
+            if ($grace_response !== null) {
+                return $grace_response;
+            }
+            return self::token_error('invalid_grant', 'The refresh token is not valid.');
+        }
+
+        self::store_rotation_grace($row, $raw_refresh, $hash, $old_access_hash, $tokens, $new_refresh_hash, $now);
+        AI_Bridge_Store::touch_client($row['client_id'], $now);
+
+        return self::token_response($tokens, $row['scope'], $access_ttl);
+    }
+
+    private static function store_rotation_grace(array $row, $raw_refresh, $old_refresh_hash, $old_access_hash, array $new_tokens, $new_refresh_hash, $now)
+    {
+        if (!function_exists('set_transient')) {
+            return;
+        }
+        self::clear_grace_for_credential($row['id']);
+
+        $refresh_grace = self::refresh_grace_seconds();
+        $access_grace = self::access_grace_seconds();
+        $tracked = [];
+
+        if ($refresh_grace > 0) {
+            $sealed = self::seal_grace_pair($new_tokens, $raw_refresh);
+            if ($sealed !== null) {
+                $rkey = 'ai_bridge_grace_refresh_' . $old_refresh_hash;
+                set_transient($rkey, [
+                    'credential_id' => $row['id'],
+                    'new_refresh_hash' => $new_refresh_hash,
+                    'expires' => $now + $refresh_grace,
+                    'sealed' => $sealed,
+                ], $refresh_grace);
+                $tracked[] = $rkey;
+            }
+        }
+
+        if ($access_grace > 0 && $old_access_hash !== '') {
+            $akey = 'ai_bridge_grace_access_' . $old_access_hash;
+            set_transient($akey, [
+                'credential_id' => $row['id'],
+                'expires' => $now + $access_grace,
+            ], $access_grace);
+            $tracked[] = $akey;
+        }
+
+        if ($tracked) {
+            set_transient('ai_bridge_grace_cred_' . $row['id'], $tracked, max($refresh_grace, $access_grace) + 60);
+        }
+    }
+
+    private static function try_refresh_grace($raw_refresh, $old_refresh_hash, $client_id)
+    {
+        if (self::refresh_grace_seconds() <= 0 || !function_exists('get_transient')) {
+            return null;
+        }
+        $grace = get_transient('ai_bridge_grace_refresh_' . $old_refresh_hash);
+        if (!is_array($grace) || empty($grace['credential_id']) || empty($grace['sealed']) || (int) ($grace['expires'] ?? 0) < time()) {
+            return null;
+        }
+        $live = AI_Bridge_Store::find_by_id($grace['credential_id']);
+        if (!$live
+            || $live['kind'] !== 'oauth'
+            || ($client_id !== '' && !hash_equals($live['client_id'], $client_id))
+            || $live['refresh_expires'] < time()
+            || !AI_Bridge_Auth::user_is_allowed($live['user_id'])
+            || !hash_equals((string) $live['refresh_hash'], (string) ($grace['new_refresh_hash'] ?? ''))) {
+            return null;
+        }
+        $pair = self::unseal_grace_pair((string) $grace['sealed'], $raw_refresh);
+        if (!is_array($pair) || empty($pair['access']) || empty($pair['refresh'])) {
+            return null;
+        }
+        $remaining = max(60, (int) $live['expires'] - time());
+        return self::token_response($pair, $live['scope'], $remaining);
+    }
+
+    public static function clear_grace_for_credential($credential_id)
+    {
+        if (!function_exists('get_transient') || !function_exists('delete_transient')) {
+            return;
+        }
+        $index_key = 'ai_bridge_grace_cred_' . (string) $credential_id;
+        $keys = get_transient($index_key);
+        if (is_array($keys)) {
+            foreach ($keys as $key) {
+                if (is_string($key) && $key !== '') {
+                    delete_transient($key);
+                }
+            }
+        }
+        delete_transient($index_key);
+    }
+
+    private static function grace_key($raw_refresh)
+    {
+        $salt = function_exists('wp_salt') ? wp_salt('auth') : (defined('AUTH_KEY') ? AUTH_KEY : 'ai-bridge-grace-salt');
+        return hash('sha256', 'ai_bridge_grace_v1|' . (string) $raw_refresh . '|' . (string) $salt, true);
+    }
+
+    private static function seal_grace_pair(array $tokens, $raw_refresh)
+    {
+        $plaintext = wp_json_encode(['access' => $tokens['access'], 'refresh' => $tokens['refresh']]);
+        if (!is_string($plaintext) || $plaintext === '') {
+            return null;
+        }
+        $key = self::grace_key($raw_refresh);
+        if (function_exists('openssl_encrypt') && in_array('aes-256-gcm', openssl_get_cipher_methods(), true)) {
+            $iv = random_bytes(12);
+            $tag = '';
+            $cipher = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+            if ($cipher !== false && strlen($tag) === 16) {
+                return 'gcm:' . base64_encode($iv . $tag . $cipher);
+            }
+        }
+        // Authenticated stream fallback when OpenSSL AES-GCM is unavailable.
+        $nonce = random_bytes(16);
+        $stream = '';
+        for ($i = 0; strlen($stream) < strlen($plaintext); $i++) {
+            $stream .= hash_hmac('sha256', $nonce . pack('N', $i), $key, true);
+        }
+        $cipher = $plaintext ^ substr($stream, 0, strlen($plaintext));
+        $mac = hash_hmac('sha256', $nonce . $cipher, $key, true);
+        return 'hmac:' . base64_encode($nonce . $mac . $cipher);
+    }
+
+    private static function unseal_grace_pair($sealed, $raw_refresh)
+    {
+        $key = self::grace_key($raw_refresh);
+        if (strpos($sealed, 'gcm:') === 0 && function_exists('openssl_decrypt')) {
+            $raw = base64_decode(substr($sealed, 4), true);
+            if (!is_string($raw) || strlen($raw) <= 28) {
+                return null;
+            }
+            $iv = substr($raw, 0, 12);
+            $tag = substr($raw, 12, 16);
+            $cipher = substr($raw, 28);
+            $plain = openssl_decrypt($cipher, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+            return is_string($plain) ? json_decode($plain, true) : null;
+        }
+        if (strpos($sealed, 'hmac:') === 0) {
+            $raw = base64_decode(substr($sealed, 5), true);
+            if (!is_string($raw) || strlen($raw) <= 48) {
+                return null;
+            }
+            $nonce = substr($raw, 0, 16);
+            $mac = substr($raw, 16, 32);
+            $cipher = substr($raw, 48);
+            $expected = hash_hmac('sha256', $nonce . $cipher, $key, true);
+            if (!hash_equals($expected, $mac)) {
+                return null;
+            }
+            $stream = '';
+            for ($i = 0; strlen($stream) < strlen($cipher); $i++) {
+                $stream .= hash_hmac('sha256', $nonce . pack('N', $i), $key, true);
+            }
+            $plain = $cipher ^ substr($stream, 0, strlen($cipher));
+            return json_decode($plain, true);
+        }
+        return null;
     }
 
     public static function handle_revoke(WP_REST_Request $request)
     {
         $hash = AI_Bridge_Auth::hash((string) $request->get_param('token'));
         $row = AI_Bridge_Store::find_by_token_hash($hash) ?: AI_Bridge_Store::find_by_refresh_hash($hash);
+        if (!$row && function_exists('get_transient')) {
+            $grace = get_transient('ai_bridge_grace_refresh_' . $hash);
+            if (!is_array($grace)) {
+                $grace = get_transient('ai_bridge_grace_access_' . $hash);
+            }
+            if (is_array($grace) && !empty($grace['credential_id'])) {
+                $row = AI_Bridge_Store::find_by_id($grace['credential_id']);
+            }
+        }
         if ($row && $row['kind'] === 'oauth') {
+            self::clear_grace_for_credential($row['id']);
             AI_Bridge_Store::delete_credential($row['id']);
         }
         // RFC 7009: the answer is the same for tokens that do not exist.
@@ -521,12 +791,12 @@ code{word-break:break-all}
         return ['access' => 'aib_' . bin2hex(random_bytes(32)), 'refresh' => 'aib_r_' . bin2hex(random_bytes(32))];
     }
 
-    private static function token_response(array $tokens, $scope)
+    private static function token_response(array $tokens, $scope, $expires_in = null)
     {
         return new WP_REST_Response([
             'access_token' => $tokens['access'],
             'token_type' => 'Bearer',
-            'expires_in' => self::ACCESS_TTL,
+            'expires_in' => $expires_in !== null ? (int) $expires_in : self::access_ttl(),
             'refresh_token' => $tokens['refresh'],
             'scope' => $scope,
         ], 200, ['Cache-Control' => 'no-store', 'Pragma' => 'no-cache']);

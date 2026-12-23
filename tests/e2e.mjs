@@ -417,14 +417,22 @@ res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token
 const pair2 = await res.json();
 check('refresh issues a new pair', res.status === 200 && pair2.access_token !== pair.access_token, JSON.stringify(pair2));
 r = await rpc('ping', {}, pair.access_token);
-check('old access token stops working', r.status === 401, r.status);
+check('old access token stays valid briefly during rotation grace window', r.status === 200, r.status);
 res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id });
-check('old refresh token stops working', res.status === 400);
-r = await rpc('ping', {}, pair2.access_token);
+const pair2Retry = await res.json();
+check('concurrent refresh retry within grace window returns the same pair', res.status === 200 && pair2Retry.access_token === pair2.access_token && pair2Retry.refresh_token === pair2.refresh_token, JSON.stringify(pair2Retry));
+res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair2.refresh_token, client_id: client.client_id });
+const pair3 = await res.json();
+check('second refresh rotates cleanly', res.status === 200 && pair3.refresh_token !== pair2.refresh_token, JSON.stringify(pair3));
+res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id });
+check('superseded refresh token stops working immediately', res.status === 400);
+r = await rpc('ping', {}, pair3.access_token);
 check('new access token works', r.status === 200, r.status);
-await form(as.revocation_endpoint, { token: pair2.refresh_token });
-r = await rpc('ping', {}, pair2.access_token);
+await form(as.revocation_endpoint, { token: pair3.refresh_token });
+r = await rpc('ping', {}, pair3.access_token);
 check('revocation ends the grant', r.status === 401, r.status);
+r = await rpc('ping', {}, pair2.access_token);
+check('revocation also invalidates grace access token immediately', r.status === 401, r.status);
 
 // Connect screen and its handlers
 const adminPage = `${site}/wp-admin/admin.php?page=ai-bridge`;

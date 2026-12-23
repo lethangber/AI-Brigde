@@ -114,7 +114,7 @@ class AI_Bridge_Connect
                     </tr>
                     <tr>
                         <th><label for="aib-days"><?php esc_html_e('Expires after (days)', 'ai-bridge'); ?></label></th>
-                        <td><input id="aib-days" name="expires_days" type="number" min="0" value="30" class="small-text">
+                        <td><input id="aib-days" name="expires_days" type="number" min="0" value="0" class="small-text">
                         <span class="description"><?php esc_html_e('0 means never.', 'ai-bridge'); ?></span></td>
                     </tr>
                 </table>

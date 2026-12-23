@@ -159,16 +159,45 @@ class AI_Bridge_Auth
             return true;
         }
 
-        self::record_auth_failure('Missing or invalid credentials.');
+        // Unauthenticated OAuth discovery probes carry no credentials; answer 401 without tripping
+        // brute-force rate limits or spamming the activity log.
+        if (self::has_credential_attempt($request)) {
+            self::record_auth_failure('Missing or invalid credentials.');
+        }
         return self::unauthorized();
+    }
+
+    private static function has_credential_attempt(WP_REST_Request $request)
+    {
+        if (trim((string) $request->get_header('authorization')) !== ''
+            || trim((string) $request->get_header('x_ai_bridge_token')) !== ''
+            || trim((string) $request->get_header('x_ai_bridge_probe')) !== '') {
+            return true;
+        }
+        foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'REDIRECT_REDIRECT_HTTP_AUTHORIZATION', 'PHP_AUTH_USER'] as $key) {
+            if (!empty($_SERVER[$key])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function authenticate_token($token)
     {
-        $row = AI_Bridge_Store::find_by_token_hash(self::hash($token));
-        if (!$row || (!empty($row['expires']) && $row['expires'] < time())) {
-            self::record_auth_failure('Invalid or expired bearer token.');
-            return self::unauthorized();
+        $hash = self::hash($token);
+        $row = AI_Bridge_Store::find_by_token_hash($hash);
+        if ($row) {
+            if (!empty($row['expires']) && $row['expires'] < time()) {
+                // Known credential whose access token naturally expired: let the client refresh
+                // cleanly without penalizing the IP's brute-force rate limit.
+                return self::unauthorized();
+            }
+        } else {
+            $row = self::find_grace_access_credential($hash);
+            if (!$row) {
+                self::record_auth_failure('Invalid or expired bearer token.');
+                return self::unauthorized();
+            }
         }
         if (!self::user_is_allowed($row['user_id'])) {
             self::record_auth_failure('Token owner is no longer an administrator.');
@@ -187,6 +216,25 @@ class AI_Bridge_Auth
             AI_Bridge_Store::touch_credential($row['id'], time());
         }
         return true;
+    }
+
+    private static function find_grace_access_credential($hash)
+    {
+        if (!function_exists('get_transient')) {
+            return null;
+        }
+        if (class_exists('AI_Bridge_OAuth') && AI_Bridge_OAuth::access_grace_seconds() <= 0) {
+            return null;
+        }
+        $grace = get_transient('ai_bridge_grace_access_' . $hash);
+        if (!is_array($grace) || empty($grace['credential_id']) || (int) ($grace['expires'] ?? 0) < time()) {
+            return null;
+        }
+        $live = AI_Bridge_Store::find_by_id($grace['credential_id']);
+        if (!$live || $live['kind'] !== 'oauth' || (!empty($live['refresh_expires']) && $live['refresh_expires'] < time())) {
+            return null;
+        }
+        return $live;
     }
 
     /**
@@ -242,7 +290,8 @@ class AI_Bridge_Auth
     }
 
     /**
-     * Some Apache and FastCGI setups strip the Authorization header, so X-AI-Bridge-Token is accepted as well.
+     * Some Apache and FastCGI setups strip or rename the Authorization header, so X-AI-Bridge-Token
+     * and common server/Apache fallbacks are checked as well.
      */
     private static function read_bearer_token(WP_REST_Request $request)
     {
@@ -252,8 +301,27 @@ class AI_Bridge_Auth
         }
 
         $header = (string) $request->get_header('authorization');
-        if ($header === '' && isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
-            $header = (string) $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+        if ($header === '') {
+            foreach (['HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'REDIRECT_REDIRECT_HTTP_AUTHORIZATION'] as $key) {
+                if (!empty($_SERVER[$key]) && is_string($_SERVER[$key])) {
+                    $header = $_SERVER[$key];
+                    break;
+                }
+            }
+        }
+        if ($header === '' && (function_exists('apache_request_headers') || function_exists('getallheaders'))) {
+            $raw_headers = function_exists('apache_request_headers') ? apache_request_headers() : getallheaders();
+            if (is_array($raw_headers)) {
+                foreach ($raw_headers as $name => $value) {
+                    $lower = strtolower((string) $name);
+                    if ($lower === 'x-ai-bridge-token' && is_string($value) && trim($value) !== '') {
+                        return trim($value);
+                    }
+                    if ($lower === 'authorization' && is_string($value) && trim($value) !== '') {
+                        $header = $value;
+                    }
+                }
+            }
         }
         if (preg_match('/^Bearer\s+(\S+)$/i', trim($header), $matches)) {
             return $matches[1];
@@ -289,11 +357,19 @@ class AI_Bridge_Auth
 
     public static function revoke($id)
     {
+        if (class_exists('AI_Bridge_OAuth')) {
+            AI_Bridge_OAuth::clear_grace_for_credential($id);
+        }
         AI_Bridge_Store::delete_credential($id);
     }
 
     public static function revoke_all()
     {
+        if (class_exists('AI_Bridge_OAuth')) {
+            foreach (array_keys(AI_Bridge_Store::credentials()) as $id) {
+                AI_Bridge_OAuth::clear_grace_for_credential($id);
+            }
+        }
         return AI_Bridge_Store::delete_all_credentials();
     }
 
@@ -306,7 +382,12 @@ class AI_Bridge_Auth
         if ($limit <= 0) {
             return false;
         }
-        $key = 'ai_bridge_auth_fail_' . md5(self::client_ip());
+        $ip_hash = md5(self::client_ip());
+        $exp = (int) get_transient('ai_bridge_auth_fail_exp_' . $ip_hash);
+        if ($exp > 0 && $exp <= time()) {
+            return false;
+        }
+        $key = 'ai_bridge_auth_fail_' . $ip_hash;
         return (int) get_transient($key) >= $limit;
     }
 
@@ -315,7 +396,17 @@ class AI_Bridge_Auth
         if (function_exists('get_transient') && function_exists('set_transient')) {
             $ip_hash = md5(self::client_ip());
             $fail_key = 'ai_bridge_auth_fail_' . $ip_hash;
-            set_transient($fail_key, (int) get_transient($fail_key) + 1, self::AUTH_WINDOW_SECONDS);
+            $exp_key = 'ai_bridge_auth_fail_exp_' . $ip_hash;
+            $now = time();
+            $exp = (int) get_transient($exp_key);
+            if ($exp <= $now) {
+                $exp = $now + self::AUTH_WINDOW_SECONDS;
+                set_transient($exp_key, $exp, self::AUTH_WINDOW_SECONDS);
+                $count = 0;
+            } else {
+                $count = (int) get_transient($fail_key);
+            }
+            set_transient($fail_key, $count + 1, max(1, $exp - $now));
 
             $log_key = 'ai_bridge_auth_log_' . $ip_hash;
             $logged = (int) get_transient($log_key);

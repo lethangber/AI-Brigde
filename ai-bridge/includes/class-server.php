@@ -36,7 +36,8 @@ class AI_Bridge_Server
         }
 
         $protocol_header = trim((string) $request->get_header('mcp_protocol_version'));
-        if ($protocol_header !== '' && !in_array($protocol_header, self::PROTOCOL_VERSIONS, true)) {
+        $resolved_protocol = self::resolve_protocol_version($protocol_header);
+        if ($resolved_protocol === null) {
             return self::respond(self::error(null, -32600, 'Unsupported MCP-Protocol-Version: ' . $protocol_header), 400);
         }
 
@@ -58,8 +59,8 @@ class AI_Bridge_Server
         }
 
         $headers = ['Cache-Control' => 'no-store'];
-        if ($protocol_header !== '') {
-            $headers['MCP-Protocol-Version'] = $protocol_header;
+        if ($resolved_protocol !== '') {
+            $headers['MCP-Protocol-Version'] = $resolved_protocol;
         }
 
         if (!$responses) {
@@ -72,6 +73,26 @@ class AI_Bridge_Server
             return new WP_REST_Response(null, 202, $headers);
         }
         return self::respond($is_batch ? $responses : $responses[0], 200, $headers);
+    }
+
+    /**
+     * Accepts all known protocol versions and negotiates newer YYYY-MM-DD client versions back to
+     * our latest supported version instead of breaking upgraded clients with HTTP 400.
+     *
+     * @return string|null Resolved version ('' when omitted), or null when unsupported/malformed.
+     */
+    private static function resolve_protocol_version($header)
+    {
+        if ($header === '') {
+            return '';
+        }
+        if (in_array($header, self::PROTOCOL_VERSIONS, true)) {
+            return $header;
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $header) && strcmp($header, self::PROTOCOL_VERSIONS[0]) > 0) {
+            return self::PROTOCOL_VERSIONS[0];
+        }
+        return null;
     }
 
     /**

@@ -20,6 +20,7 @@ function is_ssl() { return true; }
 function is_multisite() { return false; }
 function user_can($id, $cap) { return $id === 1; }
 function get_transient($key) { return $GLOBALS['transients'][$key] ?? false; }
+function set_transient($key, $val, $ttl = 0) { $GLOBALS['transients'][$key] = $val; return true; }
 function delete_transient($key) { unset($GLOBALS['transients'][$key]); }
 function untrailingslashit($s) { return rtrim($s, '/'); }
 function wp_parse_url($s) { return parse_url($s); }
@@ -44,10 +45,14 @@ foreach (['https://other.test/mcp', ['unexpected']] as $resource) {
 }
 $response = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params + ['resource' => AI_Bridge_Server::url()]));
 check($response->status === 200 && $response->data['scope'] === 'read', 'Refresh succeeds for correct resource and preserves scope');
+$retry = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params));
+check($retry->status === 200 && $retry->data['access_token'] === $response->data['access_token'] && $retry->data['refresh_token'] === $response->data['refresh_token'], 'Concurrent retry within grace window returns the same rotated pair');
+$next = AI_Bridge_OAuth::handle_token(new WP_REST_Request(['grant_type' => 'refresh_token', 'refresh_token' => $response->data['refresh_token'], 'client_id' => 'client']));
+check($next->status === 200 && $next->data['refresh_token'] !== $response->data['refresh_token'], 'New refresh token rotates again cleanly');
 $again = AI_Bridge_OAuth::handle_token(new WP_REST_Request($params));
-check($again->status === 400, 'Rotated refresh token cannot be reused');
-$fresh = AI_Bridge_Store::find_by_refresh_hash(AI_Bridge_Auth::hash($response->data['refresh_token']));
-check($fresh && $fresh['id'] === 'connection' && $fresh['hash'] === AI_Bridge_Auth::hash($response->data['access_token']), 'The rotated pair is stored on the same connection');
+check($again->status === 400, 'Old refresh token is rejected immediately once superseded by a newer rotation');
+$fresh = AI_Bridge_Store::find_by_refresh_hash(AI_Bridge_Auth::hash($next->data['refresh_token']));
+check($fresh && $fresh['id'] === 'connection' && $fresh['hash'] === AI_Bridge_Auth::hash($next->data['access_token']), 'The rotated pair is stored on the same connection');
 foreach (['short', str_repeat('a', 43), str_repeat('a', 129), str_repeat('!', 43)] as $verifier) {
     $code = 'test-code';
     $key = 'ai_bridge_code_' . AI_Bridge_Auth::hash($code);

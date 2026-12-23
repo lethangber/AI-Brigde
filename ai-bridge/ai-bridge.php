@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AI Bridge
  * Description: MCP server that lets AI agents manage this WordPress site: files, database, PHP, WP-CLI, content, plugins and themes. Access is per token and every call is logged.
- * Version: 1.5.0
+ * Version: 1.5.1
  * Requires at least: 5.7
  * Requires PHP: 7.4
  * Author: thang.me by me-toolkit.com
@@ -17,7 +17,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AI_BRIDGE_VERSION', '1.5.0');
+define('AI_BRIDGE_VERSION', '1.5.1');
 define('AI_BRIDGE_DB_VERSION', '2');
 define('AI_BRIDGE_DIR', __DIR__ . '/');
 

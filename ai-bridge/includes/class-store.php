@@ -130,6 +130,11 @@ class AI_Bridge_Store
         return $out;
     }
 
+    public static function find_by_id($id)
+    {
+        return self::find_credential('id', $id);
+    }
+
     public static function find_by_token_hash($hash)
     {
         return self::find_credential('token_hash', $hash);
@@ -244,17 +249,22 @@ class AI_Bridge_Store
     }
 
     /**
-     * Drops the least recently active clients above the limit.
+     * Drops the least recently active idle clients above the limit, never evicting clients that
+     * still own an active credential.
      */
     public static function trim_clients($max)
     {
         global $wpdb;
         $table = self::clients_table();
+        $cred_table = self::credentials_table();
         $excess = (int) $wpdb->get_var("SELECT COUNT(*) FROM {$table}") - (int) $max;
         if ($excess <= 0) {
             return;
         }
-        $ids = $wpdb->get_col($wpdb->prepare("SELECT id FROM {$table} ORDER BY GREATEST(last_used, created) ASC LIMIT %d", $excess));
+        $ids = $wpdb->get_col($wpdb->prepare(
+            "SELECT id FROM {$table} WHERE id NOT IN (SELECT DISTINCT client_id FROM {$cred_table} WHERE client_id != '') ORDER BY GREATEST(last_used, created) ASC LIMIT %d",
+            $excess
+        ));
         foreach ($ids as $id) {
             $wpdb->delete($table, ['id' => $id]);
         }
