@@ -92,6 +92,12 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
 
+## 1.5.2
+
+- **Compact connection prompt:** Shorten the universal (`Any AI app`) and per-app setup prompts in `connect.js` by ~85% (~9 lines instead of 20 repeated JSON blocks) while keeping all required MCP details, Streamable HTTP + `mcp-remote` stdio fallback, auth settings, optional `SKILL.md` link and compact per-client config hints.
+- **Clean admin screen:** Suppress WordPress core and third-party notices on AI Bridge screens (`toplevel_page_ai-bridge` and multisite network admin) via `in_admin_header` hook cleanup, scoped CSS rules and DOM cleanup while preserving AI Bridge's own `.aib-notice` messages.
+- **Release workflow:** Upgrade `actions/checkout` from `@v4` to `@v5` in `.github/workflows/release.yml`.
+
 ## 1.5.1
 
 - **Connection stability & OAuth resilience:** Increase default OAuth access token lifetime to 24 hours (`ai_bridge_oauth_access_ttl`) and refresh token lifetime to 90 days (`ai_bridge_oauth_refresh_ttl`); add an encrypted 120-second idempotent refresh grace window (`ai_bridge_oauth_refresh_grace`) and a 60-second in-flight access token grace window (`ai_bridge_oauth_access_grace`) so concurrent cloud workers or dropped refresh responses recover the rotated pair cleanly instead of breaking the session with `invalid_grant`, while keeping immediate invalidation on revocation or subsequent rotation; accept omitted or HTTP Basic `client_id` on public client refresh; update client `last_used` on refresh and protect clients with active credentials from `trim_clients()`.

@@ -1,4 +1,29 @@
 /* AI Bridge admin. Full-width WordPress system type and controls; colours from DESIGN.md. */
+
+/* Hide any WordPress core or third-party notices injected outside or inside the AI Bridge UI. */
+body.toplevel_page_ai-bridge #wpbody-content > .notice,
+body.toplevel_page_ai-bridge #wpbody-content > .updated,
+body.toplevel_page_ai-bridge #wpbody-content > .error,
+body.toplevel_page_ai-bridge #wpbody-content > .update-nag,
+body.toplevel_page_ai-bridge #wpbody-content > #message,
+body.toplevel_page_ai-bridge .wrap.aib .notice,
+body.toplevel_page_ai-bridge .wrap.aib .updated,
+body.toplevel_page_ai-bridge .wrap.aib .error,
+body.toplevel_page_ai-bridge .wrap.aib .update-nag,
+body.toplevel_page_ai-bridge .wrap.aib .e-notice,
+body.toplevel_page_ai-bridge-network #wpbody-content > .notice,
+body.toplevel_page_ai-bridge-network #wpbody-content > .updated,
+body.toplevel_page_ai-bridge-network #wpbody-content > .error,
+body.toplevel_page_ai-bridge-network #wpbody-content > .update-nag,
+body.toplevel_page_ai-bridge-network #wpbody-content > #message,
+body.toplevel_page_ai-bridge-network .wrap.aib .notice,
+body.toplevel_page_ai-bridge-network .wrap.aib .updated,
+body.toplevel_page_ai-bridge-network .wrap.aib .error,
+body.toplevel_page_ai-bridge-network .wrap.aib .update-nag,
+body.toplevel_page_ai-bridge-network .wrap.aib .e-notice {
+  display: none !important;
+}
+
 .aib {
   --aib-blue: #2271b1;
   --aib-blue-tint: #f0f6fc;

@@ -42,7 +42,8 @@ try {
   assert.doesNotMatch(await page.locator('#aib-prompt').innerText(), /fixture-only/);
   await page.locator('#aib-tools').selectOption('any');
   const universal = await page.locator('#aib-prompt').innerText();
-  assert.match(universal, /## Claude Code[\s\S]*## Cursor[\s\S]*## Other \(stdio\)/);
+  assert.match(universal, /ai-bridge-example-test[\s\S]*mcp-remote[\s\S]*Claude Code[\s\S]*Cursor/);
+  assert.ok(universal.length < 1200, 'Universal prompt stays concise: ' + universal.length);
   assert.equal(await page.locator('#aib-manual-box').isVisible(), false);
   await page.locator('#aib-tools').selectOption('chatgpt');
   assert.equal(await page.locator('[data-method=token]').isVisible(), false);

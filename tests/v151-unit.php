@@ -60,6 +60,11 @@ $GLOBALS['options'] = ['ai_bridge_enabled' => '1'];
 $GLOBALS['transients'] = [];
 $GLOBALS['filters_map'] = [];
 $GLOBALS['current_user_id'] = 0;
+$GLOBALS['mock_screen'] = null;
+$GLOBALS['removed_action_hooks'] = [];
+
+function get_current_screen() { return $GLOBALS['mock_screen']; }
+function remove_all_actions($hook) { $GLOBALS['removed_action_hooks'][] = $hook; return true; }
 
 function rest_get_server() { return $GLOBALS['rest_server']; }
 function apply_filters($h, $v, ...$args) {
@@ -89,6 +94,7 @@ require AI_BRIDGE_DIR . 'includes/class-logger.php';
 require AI_BRIDGE_DIR . 'includes/class-tools.php';
 require AI_BRIDGE_DIR . 'includes/class-server.php';
 require AI_BRIDGE_DIR . 'includes/class-oauth.php';
+require AI_BRIDGE_DIR . 'includes/class-admin.php';
 
 function check($cond, $label) {
     if (!$cond) { fwrite(STDERR, 'FAIL: ' . $label . PHP_EOL); exit(1); }
@@ -208,6 +214,24 @@ $r_old = AI_Bridge_Server::handle(new WP_REST_Request('POST', ['mcp_protocol_ver
 check($r_old->status === 400, 'Old unsupported MCP-Protocol-Version is still rejected with 400');
 $r_bad = AI_Bridge_Server::handle(new WP_REST_Request('POST', ['mcp_protocol_version' => 'invalid'], [], json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'ping'])));
 check($r_bad->status === 400, 'Malformed MCP-Protocol-Version is still rejected with 400');
+
+// 7. Admin screen suppresses all foreign/core admin notices ONLY on AI Bridge screens
+$GLOBALS['mock_screen'] = (object) ['id' => 'dashboard'];
+$GLOBALS['removed_action_hooks'] = [];
+AI_Bridge_Admin::suppress_foreign_notices();
+check($GLOBALS['removed_action_hooks'] === [], 'Foreign notice suppression does nothing on non-AI Bridge screens');
+
+foreach (['toplevel_page_ai-bridge', 'toplevel_page_ai-bridge-network'] as $sid) {
+    $GLOBALS['mock_screen'] = (object) ['id' => $sid];
+    $GLOBALS['removed_action_hooks'] = [];
+    AI_Bridge_Admin::suppress_foreign_notices();
+    check(
+        $GLOBALS['removed_action_hooks'] === ['admin_notices', 'all_admin_notices', 'network_admin_notices', 'user_admin_notices'],
+        'Foreign notice suppression strips all notice hooks on ' . $sid
+    );
+}
+$admin_css = file_get_contents(AI_BRIDGE_DIR . 'assets/admin.css');
+check(strpos($admin_css, 'body.toplevel_page_ai-bridge .wrap.aib .notice') !== false, 'admin.css hides any late-injected foreign notices');
 
 // Cleanup
 @unlink($tmp_root . '/wp-admin/includes/upgrade.php');

@@ -22,6 +22,7 @@ class AI_Bridge_Admin
             add_action('network_admin_menu', [self::class, 'menu']);
         }
         add_action('admin_enqueue_scripts', [self::class, 'enqueue']);
+        add_action('in_admin_header', [self::class, 'suppress_foreign_notices'], PHP_INT_MAX);
         add_action('admin_post_ai_bridge_toggle', [self::class, 'handle_toggle']);
         add_action('admin_post_ai_bridge_create_token', [self::class, 'handle_create_token']);
         add_action('admin_post_ai_bridge_create_app_password', [self::class, 'handle_create_app_password']);
@@ -92,6 +93,35 @@ class AI_Bridge_Admin
             wp_die(esc_html__('You are not allowed to do this.', 'ai-bridge'), 403);
         }
         check_admin_referer($action);
+    }
+
+    public static function is_plugin_screen()
+    {
+        if (!function_exists('get_current_screen')) {
+            return false;
+        }
+        $screen = get_current_screen();
+        if (!$screen || !isset($screen->id)) {
+            return false;
+        }
+        $base = 'toplevel_page_' . self::PAGE;
+        return $screen->id === $base || $screen->id === $base . '-network';
+    }
+
+    /**
+     * Prevents WordPress core and third-party plugins from injecting notices into AI Bridge's UI.
+     */
+    public static function suppress_foreign_notices()
+    {
+        if (!self::is_plugin_screen()) {
+            return;
+        }
+        if (function_exists('remove_all_actions')) {
+            remove_all_actions('admin_notices');
+            remove_all_actions('all_admin_notices');
+            remove_all_actions('network_admin_notices');
+            remove_all_actions('user_admin_notices');
+        }
     }
 
     public static function menu()

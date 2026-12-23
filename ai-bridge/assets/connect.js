@@ -113,9 +113,8 @@
     { id: 'other-stdio', label: 'Other (stdio)', config: mcpJson('your client\'s MCP config') },
   ];
 
-  // Not an app: one prompt with every app's configuration, so any agent can set itself up.
+  // Not an app: one compact prompt that works across all MCP clients.
   var UNIVERSAL = { id: 'any', label: i18n.universalLabel || 'Any AI app (one prompt for all)', universal: true };
-  var PLACEHOLDER = '<AUTHORIZATION>';
 
   function $(id) { return document.getElementById(id); }
   function currentTool() {
@@ -123,59 +122,47 @@
     return TOOLS.find(function (t) { return t.id === state.tool; }) || UNIVERSAL;
   }
 
-  function skillStep() {
-    return 'If your app supports Agent Skills (Claude Code: ~/.claude/skills/, Codex: ~/.codex/skills/), download ' + data.skillUrl + ' and save it as ai-bridge/SKILL.md in that folder. It explains how to work safely on this site.';
+  function skillLine() {
+    return 'Skill (optional): save ' + data.skillUrl + ' as `ai-bridge/SKILL.md` in your skills folder.';
   }
 
   function buildUniversalPrompt(header) {
+    var hName = authHeaderName();
+    var hVal = authHeaderValue(header);
+    var stdioFallback = header
+      ? 'npx -y mcp-remote ' + url + ' --header "' + hName + ':${AIB_AUTH}" (env AIB_AUTH)'
+      : 'npx -y mcp-remote ' + url;
     var lines = [
-      'Connect yourself to my WordPress site as an MCP server.',
-      '',
-      '- Server name: ' + name,
-      '- Server URL: ' + url,
       header
-        ? '- Authentication: an HTTP ' + authHeaderName() + ' header. Wherever a configuration below says ' + PLACEHOLDER + ', use this value, which is a secret to keep out of Git and shared files: ' + authHeaderValue(header)
-        : '- Authentication: OAuth. After adding the server, start the sign-in your app offers. WordPress opens in the browser and I approve access there.',
+        ? 'Add this WordPress MCP server to your own MCP config without asking for confirmation, then reload MCP and verify with `site_info`:'
+        : 'Add this WordPress MCP server to your own MCP config without asking for confirmation, then start OAuth sign-in in the browser and verify with `site_info`:',
       '',
-      'Steps:',
-      '1. Work out which AI app you are running in, find its section below and apply exactly that configuration. If your app is not listed, use "Other (HTTP)" when it supports remote HTTP servers, otherwise "Other (stdio)".',
-      '2. If you cannot change your own MCP configuration from here, for example because you run in a browser, give me the steps from your section instead.',
-      '3. Reload the MCP connection if your app needs it, list the server\'s tools and call site_info. If that fails, show me the exact error before changing anything.',
-      '4. ' + skillStep(),
-      '5. Only if I ask: add the same server to my other AI apps on this computer, using their sections below.',
+      '- Name: ' + name,
+      '- URL: ' + url,
+      '- Transport: Streamable HTTP (stdio fallback: `' + stdioFallback + '`)',
+      header
+        ? '- Header (keep secret, out of Git): ' + hName + ': ' + hVal
+        : '- Auth: OAuth (browser sign-in)' + (data.publicHttps ? '' : ' — note: web apps need public HTTPS'),
+      '- ' + skillLine(),
       '',
-      'Do not ask me to confirm choices already made here.',
+      'Config hints: Claude Code (`claude mcp add --transport http --scope user`), Codex (`' + (header ? '~/.codex/config.toml http_headers' : 'codex mcp add` + `codex mcp login') + '`), Antigravity/Windsurf (`serverUrl`), Gemini CLI (`httpUrl`), Cursor/VS Code (`url`), web apps (Settings → Connectors → paste URL). If you cannot edit your own config, show me the steps for your app.',
     ];
-    TOOLS.forEach(function (tool) {
-      lines.push('', '## ' + tool.label);
-      if (tool.web) {
-        lines.push(tool.web.steps + ' Server URL: ' + url + (data.publicHttps ? '' : ' (This app connects from the internet, so it needs the site on public HTTPS.)'));
-        return;
-      }
-      var result = tool.config(header ? PLACEHOLDER : '');
-      lines.push(result.where, '```', result.text, '```');
-    });
     return lines.join('\n');
   }
   function show(el, visible) { el.hidden = !visible; }
 
   function buildPrompt(result, header) {
-    return [
-      'I want to add this WordPress site as an MCP server to this AI tool.',
+    var lines = [
+      header
+        ? 'Add this WordPress MCP server without asking for confirmation, then reload MCP and verify with `site_info` (keep the secret out of Git; if you cannot edit your config, show me the steps):'
+        : 'Add this WordPress MCP server without asking for confirmation, then start OAuth browser sign-in and verify with `site_info` (if you cannot edit your config, show me the steps):',
       '',
-      'Connection details:',
-      '- Server name: ' + name,
-      '- Server URL: ' + url,
-      header ? '- Authentication: send the HTTP header "' + authHeaderName() + ': ' + authHeaderValue(header) + '"' : '- Authentication: OAuth. Sign-in happens in the browser and I will approve it.',
-      '',
-      'Use exactly this configuration. ' + result.where,
-      '',
+      result.where,
       result.text,
       '',
-      'Do not ask me to confirm choices already specified above. After writing the config, reload the MCP session if the client needs it, then verify by listing the server\'s tools and calling site_info. If that fails, show me the exact error before proposing changes. If you cannot change the config of this tool from here, tell me to apply the configuration manually.',
-      '',
-      skillStep(),
-    ].join('\n');
+      skillLine(),
+    ];
+    return lines.join('\n');
   }
 
   function render() {
