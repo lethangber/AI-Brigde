@@ -13,12 +13,13 @@ if (!defined('ABSPATH')) {
 class AI_Bridge_Updater
 {
     const REPOSITORY = 'lethangber/AI-Brigde';
+    const RELEASE_PREFIX = 'https://github.com/' . self::REPOSITORY . '/releases/download/';
     const ASSET = 'ai-bridge.zip';
     const CHECKSUM_ASSET = 'ai-bridge.zip.sha256';
     const REQUIRES_WP = '5.7';
     const REQUIRES_PHP = '7.4';
     const TESTED_WP = '6.9';
-    const CACHE_KEY = 'ai_bridge_latest_release';
+    const CACHE_KEY = 'ai_bridge_latest_release_v2';
     const CACHE_TTL = 6 * HOUR_IN_SECONDS;
     const FAILURE_TTL = HOUR_IN_SECONDS;
 
@@ -26,7 +27,7 @@ class AI_Bridge_Updater
     {
         add_filter('pre_set_site_transient_update_plugins', [self::class, 'inject_update']);
         add_filter('plugins_api', [self::class, 'plugin_information'], 10, 3);
-        add_filter('upgrader_pre_download', [self::class, 'verify_download'], 10, 3);
+        add_filter('upgrader_pre_download', [self::class, 'verify_download'], PHP_INT_MAX, 4);
         add_action('upgrader_process_complete', [self::class, 'clear_cache']);
     }
 
@@ -47,12 +48,26 @@ class AI_Bridge_Updater
     {
         $cached = get_site_transient(self::CACHE_KEY);
         if (is_array($cached)) {
-            return $cached['release'];
+            $release = $cached['release'] ?? null;
+            return self::valid_release($release) ? $release : null;
         }
 
         $release = self::fetch();
         set_site_transient(self::CACHE_KEY, ['release' => $release], $release ? self::CACHE_TTL : self::FAILURE_TTL);
         return $release;
+    }
+
+    private static function valid_release($release)
+    {
+        if (!is_array($release) || !is_string($release['tag'] ?? null)
+            || !preg_match('/\A[vV]?(\d+\.\d+\.\d+)\z/', $release['tag'], $match)) {
+            return false;
+        }
+        $base = self::RELEASE_PREFIX . $release['tag'] . '/';
+        return ($release['version'] ?? null) === $match[1]
+            && ($release['package'] ?? null) === $base . self::ASSET
+            && ($release['checksum_url'] ?? null) === $base . self::CHECKSUM_ASSET
+            && is_string($release['url'] ?? null) && is_string($release['notes'] ?? null);
     }
 
     private static function fetch()
@@ -66,74 +81,72 @@ class AI_Bridge_Updater
         }
 
         $body = json_decode(wp_remote_retrieve_body($response), true);
-        if (!is_array($body) || empty($body['tag_name']) || !is_array($body['assets'] ?? null)) {
+        if (!is_array($body) || !is_string($body['tag_name'] ?? null) || !is_array($body['assets'] ?? null)) {
             return null;
         }
 
-        $version = ltrim((string) $body['tag_name'], 'vV');
-        if (!preg_match('/^\d+\.\d+\.\d+/', $version)) {
-            return null;
-        }
-
-        $prefix = 'https://github.com/' . self::REPOSITORY . '/releases/download/';
-        $package_url = '';
-        $checksum_url = '';
+        $release = [
+            'tag' => $body['tag_name'],
+            'version' => ltrim($body['tag_name'], 'vV'),
+            'url' => 'https://github.com/' . self::REPOSITORY . '/releases/tag/' . $body['tag_name'],
+            'notes' => is_string($body['body'] ?? null) ? $body['body'] : '',
+        ];
         foreach ($body['assets'] as $asset) {
-            $url = (string) ($asset['browser_download_url'] ?? '');
-            if (strpos($url, $prefix) !== 0) {
-                continue;
-            }
             if (($asset['name'] ?? '') === self::ASSET) {
-                $package_url = $url;
+                $release['package'] = $asset['browser_download_url'] ?? null;
             } elseif (($asset['name'] ?? '') === self::CHECKSUM_ASSET) {
-                $checksum_url = $url;
+                $release['checksum_url'] = $asset['browser_download_url'] ?? null;
             }
         }
-        if ($package_url !== '') {
-            return [
-                'version' => $version,
-                'package' => $package_url,
-                'checksum_url' => $checksum_url,
-                'url' => (string) ($body['html_url'] ?? 'https://github.com/' . self::REPOSITORY),
-                'notes' => (string) ($body['body'] ?? ''),
-            ];
-        }
-        return null;
+        return self::valid_release($release) ? $release : null;
     }
 
     /**
-     * Verifies the downloaded ZIP against ai-bridge.zip.sha256 when published alongside the release.
+     * Verify our release even if another upgrader filter has already downloaded the ZIP.
      */
-    public static function verify_download($reply, $package, $upgrader)
+    public static function verify_download($reply, $package, $upgrader, $hook_extra = [])
     {
-        $prefix = 'https://github.com/' . self::REPOSITORY . '/releases/download/';
-        if ($reply !== false || !is_string($package) || strpos($package, $prefix) !== 0) {
+        if (is_wp_error($reply) || ($hook_extra['type'] ?? 'plugin') !== 'plugin') {
+            return $reply;
+        }
+        if (isset($hook_extra['plugin'])) {
+            if ($hook_extra['plugin'] !== self::basename()) {
+                return $reply;
+            }
+        } elseif (!is_string($package) || strpos($package, self::RELEASE_PREFIX) !== 0
+            || basename((string) wp_parse_url($package, PHP_URL_PATH)) !== self::ASSET) {
             return $reply;
         }
         $release = self::latest();
-        if (!$release || ($release['package'] ?? '') !== $package || empty($release['checksum_url'])) {
-            return $reply;
+        if (!$release || $release['package'] !== $package) {
+            return new WP_Error('checksum_unavailable', 'No matching verified release metadata for this AI Bridge package. Check for updates again.');
         }
 
         $checksum_response = wp_remote_get($release['checksum_url'], [
             'timeout' => 15,
+            'limit_response_size' => 1024,
             'headers' => ['User-Agent' => 'AI-Bridge/' . AI_BRIDGE_VERSION],
         ]);
         if (is_wp_error($checksum_response) || wp_remote_retrieve_response_code($checksum_response) !== 200) {
             return new WP_Error('checksum_fetch_failed', 'Could not download the SHA-256 checksum for AI Bridge.');
         }
-        if (!preg_match('/\b([0-9a-f]{64})\b/i', (string) wp_remote_retrieve_body($checksum_response), $match)) {
+        $pattern = '/\A([a-fA-F0-9]{64})(?:[ \t]{1,2}\*?' . preg_quote(self::ASSET, '/') . ')?(?:\r?\n)?\z/';
+        if (!preg_match($pattern, (string) wp_remote_retrieve_body($checksum_response), $match)) {
             return new WP_Error('checksum_invalid', 'The published SHA-256 checksum file is malformed.');
         }
         $expected = strtolower($match[1]);
 
-        $tmp = download_url($package, 300);
+        $tmp = $reply === false ? download_url($package, 300) : $reply;
         if (is_wp_error($tmp)) {
             return $tmp;
         }
-        $actual = strtolower((string) hash_file('sha256', $tmp));
-        if (!hash_equals($expected, $actual)) {
-            @unlink($tmp);
+        if (!is_string($tmp) || strpos($tmp, '://') !== false || !is_file($tmp) || !is_readable($tmp)) {
+            return new WP_Error('package_unreadable', 'Could not read the downloaded AI Bridge package.');
+        }
+        if (!hash_equals($expected, (string) @hash_file('sha256', $tmp))) {
+            if ($reply === false) {
+                @unlink($tmp);
+            }
             return new WP_Error('checksum_mismatch', 'AI Bridge package SHA-256 checksum verification failed.');
         }
         return $tmp;
@@ -147,6 +160,7 @@ class AI_Bridge_Updater
 
         $release = self::latest();
         if (!$release) {
+            unset($transient->response[self::basename()], $transient->no_update[self::basename()]);
             return $transient;
         }
 

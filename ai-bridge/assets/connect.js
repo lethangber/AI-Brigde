@@ -6,9 +6,8 @@
   var name = data.name;
   var url = data.url;
   var state = { tool: data.tool, method: data.method, altHeader: false };
-  var secret = data.secret;
-  // Keep the one-time credential in this closure only.
-  delete data.secret;
+  // Never put a credential into the page bootstrap or an AI prompt.
+  var secret = null;
   if (!['oauth', 'token', 'app-password'].includes(state.method)) state.method = 'oauth';
 
   function json(value) {
@@ -134,7 +133,7 @@
       : 'npx -y mcp-remote ' + url;
     var lines = [
       header
-        ? 'Add this WordPress MCP server to your own MCP config without asking for confirmation, then reload MCP and verify with `site_info`:'
+        ? 'Show me how to configure this WordPress MCP server. I will enter the credential privately in place of REPLACE_LOCALLY, then verify with `site_info`:'
         : 'Add this WordPress MCP server to your own MCP config without asking for confirmation, then start OAuth sign-in in the browser and verify with `site_info`:',
       '',
       '- Name: ' + name,
@@ -154,7 +153,7 @@
   function buildPrompt(result, header) {
     var lines = [
       header
-        ? 'Add this WordPress MCP server without asking for confirmation, then reload MCP and verify with `site_info` (keep the secret out of Git; if you cannot edit your config, show me the steps):'
+        ? 'Show me how to configure this WordPress MCP server. I will enter the credential privately in place of REPLACE_LOCALLY, then verify with `site_info`:'
         : 'Add this WordPress MCP server without asking for confirmation, then start OAuth browser sign-in and verify with `site_info` (if you cannot edit your config, show me the steps):',
       '',
       result.where,
@@ -175,7 +174,6 @@
       button.setAttribute('aria-pressed', String(button.dataset.method === state.method));
       button.hidden = !!tool.web && button.dataset.method !== 'oauth';
     });
-    document.querySelectorAll('form input[name=tool]').forEach(function (input) { input.value = tool.id; });
 
     var labelInput = $('aib-label');
     if (labelInput && !labelInput.dataset.touched) labelInput.value = tool.label;
@@ -193,8 +191,8 @@
       : hasSecret ? (i18n.statusReadySecret || 'Your credential is ready. Test it, then copy the configuration into your app.')
       : state.method === 'oauth' ? (i18n.statusOauth || 'Follow the instructions below. Your app will open WordPress so you can sign in and approve access.')
       : (i18n.statusCreate || 'Create a credential below. Then we will show your app’s configuration.');
-    show($('aib-form-token'), state.method === 'token' && !hasSecret);
-    show($('aib-form-app-password'), state.method === 'app-password' && !hasSecret);
+    show($('aib-form-token'), data.secure !== false && state.method === 'token' && !hasSecret);
+    show($('aib-form-app-password'), data.secure !== false && state.method === 'app-password' && !hasSecret);
     show($('aib-once'), !!hasSecret);
 
     var ready = state.method === 'oauth' || hasSecret;
@@ -207,10 +205,15 @@
     if (!ready) return;
 
     var header = hasSecret ? secret.header : '';
+    var promptHeader = header ? (state.method === 'token' ? 'Bearer ' : 'Basic ') + 'REPLACE_LOCALLY' : '';
     if (tool.universal) {
-      show($('aib-manual-box'), false);
+      show($('aib-manual-box'), !!header);
+      if (header) {
+        $('aib-where').textContent = i18n.manualHeader;
+        $('aib-snippet').textContent = authHeaderName() + ': ' + authHeaderValue(header);
+      }
       $('aib-intro').textContent = i18n.universalIntro || 'Paste this prompt into any AI app that can use MCP. The app finds its own section and configures itself; apps in a browser tell you the steps instead.';
-      $('aib-prompt').textContent = buildUniversalPrompt(header);
+      $('aib-prompt').textContent = buildUniversalPrompt(promptHeader);
       show($('aib-prompt-warning'), !!header);
       return;
     }
@@ -224,9 +227,8 @@
     var result = tool.config(header);
     $('aib-where').textContent = result.where;
     $('aib-snippet').textContent = result.text;
-    $('aib-prompt').textContent = buildPrompt(result, header);
+    $('aib-prompt').textContent = buildPrompt(tool.config(promptHeader), promptHeader);
     show($('aib-prompt-warning'), !!header);
-    if (secret && secret.note) $('aib-intro').textContent = secret.note;
   }
 
   var toolsBox = $('aib-tools');
@@ -237,6 +239,56 @@
     toolsBox.appendChild(pill);
   });
   toolsBox.addEventListener('change', function () { state.tool = toolsBox.value; render(); });
+
+  var creating = false;
+  var controls = document.querySelectorAll('#aib-tools, .aib-method, .aib-connect [type=submit]');
+  ['token', 'app-password'].forEach(function (method) {
+    var form = $('aib-form-' + method);
+    form.addEventListener('submit', async function (event) {
+      event.preventDefault();
+      if (creating || method !== state.method || data.secure === false) return;
+      var body = new FormData(form);
+      creating = true;
+      controls.forEach(function (control) { control.disabled = true; });
+      var status = $('aib-status');
+      status.dataset.state = '';
+      status.textContent = i18n.creating;
+      var controller = new AbortController();
+      var timeout = setTimeout(function () { controller.abort(); }, 30000);
+      try {
+        var response = await fetch(form.getAttribute('action'), {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+          body: body, signal: controller.signal
+        });
+        var result = await response.json();
+        if (!response.ok || !result.success || !result.data || result.data.method !== method ||
+            typeof result.data.header !== 'string' || !result.data.header) {
+          status.dataset.state = 'error';
+          status.textContent = typeof result.data === 'string' ? result.data : i18n.createFailed;
+          return;
+        }
+        secret = result.data;
+        if (method === 'token' && Number.isInteger(secret.count)) {
+          document.querySelectorAll('[data-aib-connections]').forEach(function (count) {
+            count.textContent = String(secret.count);
+          });
+        }
+        state.altHeader = false;
+        render();
+      } catch (error) {
+        status.dataset.state = 'error';
+        status.textContent = i18n.createFailed;
+      } finally {
+        clearTimeout(timeout);
+        creating = false;
+        controls.forEach(function (control) { control.disabled = false; });
+      }
+    });
+  });
+  window.addEventListener('pagehide', function () {
+    secret = null;
+    render();
+  });
 
   var testing = false;
   function sendPing(headers, signal) {

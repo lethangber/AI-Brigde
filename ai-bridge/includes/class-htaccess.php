@@ -141,6 +141,7 @@ class AI_Bridge_Htaccess
         if (is_wp_error($backup)) {
             return $backup;
         }
+        require_once __DIR__ . '/file-io.php';
         $written = ai_bridge_atomic_write($path, $content);
         if (is_wp_error($written)) {
             return $written;

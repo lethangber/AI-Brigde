@@ -36,6 +36,9 @@ class AI_Bridge_Auth {
         ];
     }
 }
+class AI_Bridge_Store {
+    public static function credential_count() { return count(AI_Bridge_Auth::all()); }
+}
 class AI_Bridge_Logger {
     const RETENTION_DAYS = 30;
     public static function stats() { return ['calls' => 128, 'errors' => 3, 'last' => gmdate('Y-m-d H:i:s', time() - 300)]; }
@@ -59,12 +62,9 @@ class AI_Bridge_Updater {
 function wp_register_ability() {}
 function get_current_user_id() { return 1; }
 function wp_get_current_user() { return (object) ['ID' => 1]; }
-// AIB_FIXTURE_QUERY holds extra query arguments; secret=1 stands in for a token created a moment ago.
+// AIB_FIXTURE_QUERY holds extra query arguments.
 parse_str((string) getenv('AIB_FIXTURE_QUERY'), $fixture_query);
-function get_transient($key) {
-    global $fixture_query;
-    return empty($fixture_query['secret']) ? null : ['method' => 'token', 'header' => 'Bearer fixture-only'];
-}
+function get_transient($key) { return false; }
 function delete_transient($key) {}
 function get_option($key) { return ['ai_bridge_share_abilities' => '1', 'date_format' => 'j. F Y'][$key] ?? false; }
 function wp_unslash($s) { return $s; }
@@ -78,6 +78,7 @@ function wp_parse_url($s, $component = -1) { return parse_url($s, $component); }
 function is_ssl() { return true; }
 function is_multisite() { return false; }
 function admin_url($s = '') { return 'https://example.test/wp-admin/' . $s; }
+function wp_create_nonce($action) { return 'fixture-nonce'; }
 function self_admin_url($s = '') { return admin_url($s); }
 function add_query_arg($args, $url) { return $url . '?' . http_build_query($args); }
 // AIB_ASSET_BASE is the URL of the ai-bridge folder; it defaults to a file:// URL.

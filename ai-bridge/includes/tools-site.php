@@ -4,8 +4,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-add_action('ai_bridge_register_tools', 'ai_bridge_register_site_tools');
-
 function ai_bridge_register_site_tools()
 {
     AI_Bridge_Tools::add('cache_clear', 'content', 'Clear page caches after a change: WP Rocket, LiteSpeed Cache, W3 Total Cache, WP Super Cache, WP Fastest Cache, FlyingPress, SiteGround Optimizer, Breeze, Hummingbird, Nginx Helper, Autoptimize, Cache Enabler, Cloudflare, Kinsta Cache and WP Engine. With post_ids or urls, plugins that can purge single pages do only those; the others clear everything.', [

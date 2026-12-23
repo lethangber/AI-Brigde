@@ -146,10 +146,26 @@ function wp_set_comment_status($id, $status, $wp_error = false) {
 function wp_spam_comment($id) { $GLOBALS['mock_comments'][$id]->status = 'spam'; return true; }
 function wp_trash_comment($id) { $GLOBALS['mock_comments'][$id]->status = 'trash'; return true; }
 function wp_untrash_comment($id) { $GLOBALS['mock_comments'][$id]->status = 'approved'; return true; }
-function download_url($url, $timeout = 120) {
-    $tmp = tempnam(sys_get_temp_dir(), 'aib-side-');
-    file_put_contents($tmp, str_repeat('X', (int) ($GLOBALS['mock_download_bytes'] ?? 100)));
-    return $tmp;
+function wp_tempnam($name) {
+    return tempnam($GLOBALS['tmp_root'], 'aib-side-');
+}
+function wp_safe_remote_get($url, $args) {
+    $GLOBALS['side_request'] = $args;
+    $bytes = min($GLOBALS['mock_download_bytes'], $args['limit_response_size'] ?? PHP_INT_MAX);
+    file_put_contents($args['filename'], str_repeat('X', $bytes));
+    return $GLOBALS['mock_side_response'] ?? ['status' => 200, 'headers' => []];
+}
+function verify_file_md5($file, $digest) {
+    return md5_file($file) === $digest ? true : new WP_Error('md5_mismatch');
+}
+function media_handle_sideload($file, $post_id, $title) {
+    $GLOBALS['side_imports'][] = [$file['name'], filesize($file['tmp_name']), $post_id, $title];
+    return $GLOBALS['mock_side_id'] ?? 42;
+}
+function wp_get_attachment_url($id) { return 'https://example.test/media/' . $id; }
+function update_post_meta($id, $key, $value) {
+    $GLOBALS['side_meta'][$id][$key] = $value;
+    return true;
 }
 function wp_remote_get($url, $args = []) {
     $GLOBALS['last_remote_args'] = $args;
@@ -322,9 +338,36 @@ AI_Bridge_Auth::run_as(['token_id' => 'r', 'label' => 'R', 'scope' => 'read', 'u
 check(ai_bridge_external_abilities_count() === 1, 'site_info abilities count excludes ai-bridge/* abilities');
 
 $GLOBALS['mock_download_bytes'] = 1024;
+$GLOBALS['side_imports'] = [];
 $GLOBALS['filters_map']['ai_bridge_max_upload_bytes'] = static function () { return 512; };
 $side_err = ai_bridge_media_sideload(['url' => 'https://example.test/big.png']);
 check(is_wp_error($side_err) && $side_err->code === 'file_too_large', 'media_sideload enforces ai_bridge_max_upload_bytes');
+$request = $GLOBALS['side_request'];
+check($request['stream'] === true && $request['limit_response_size'] === 513 && !file_exists($request['filename']),
+    'Sideload streams at most the configured limit plus a sentinel byte and removes oversized data without Content-Length');
+$GLOBALS['mock_download_bytes'] = 512;
+foreach ([
+    new WP_Error('http_request_failed'),
+    ['status' => 404],
+    ['status' => 206],
+    ['status' => 200, 'headers' => ['content-length' => '513']],
+    ['status' => 200, 'headers' => ['content-md5' => str_repeat('0', 32)]],
+] as $response) {
+    $GLOBALS['mock_side_response'] = $response;
+    $side_err = ai_bridge_media_sideload(['url' => 'https://example.test/bad.png']);
+    check(is_wp_error($side_err) && !$GLOBALS['side_imports'] && !file_exists($GLOBALS['side_request']['filename']),
+        'Sideload refuses failed, partial or corrupt media before import and cleans up: ' . $side_err->code);
+}
+$GLOBALS['mock_side_response'] = ['status' => 200, 'headers' => ['content-length' => '512']];
+$side = ai_bridge_media_sideload(['url' => 'https://example.test/image.png?size=512', 'title' => 'Image', 'attach_to' => 8, 'alt' => 'Caption']);
+check(!is_wp_error($side) && $side['id'] === 42 && $GLOBALS['side_imports'] === [['image.png', 512, 8, 'Image']]
+    && $GLOBALS['side_meta'][42]['_wp_attachment_image_alt'] === 'Caption' && !file_exists($GLOBALS['side_request']['filename']),
+    'Sideload accepts exact-limit media and retains filename, title, parent and alt text');
+$GLOBALS['mock_side_id'] = new WP_Error('import_failed');
+$side_err = ai_bridge_media_sideload(['url' => 'https://example.test/other.png']);
+check(is_wp_error($side_err) && $side_err->code === 'import_failed' && !file_exists($GLOBALS['side_request']['filename']),
+    'Failed media import leaves no temporary file');
+unset($GLOBALS['mock_side_id'], $GLOBALS['mock_side_response']);
 unset($GLOBALS['filters_map']['ai_bridge_max_upload_bytes']);
 
 // 11. New WP ops tools: cron_list, transient_delete, comment_list, comment_update

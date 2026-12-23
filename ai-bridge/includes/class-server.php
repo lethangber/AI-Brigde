@@ -13,6 +13,7 @@ class AI_Bridge_Server
     const ROUTE = '/mcp';
     const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
     const DEFAULT_MAX_RESPONSE_BYTES = 2097152;
+    const DEFAULT_MAX_BATCH_SIZE = 16;
 
     public static function url()
     {
@@ -49,7 +50,15 @@ class AI_Bridge_Server
             return self::respond(self::error(null, -32600, 'Invalid Request'), 400);
         }
 
-        $is_batch = array_keys($body) === range(0, count($body) - 1);
+        // Check before dispatch: an oversized batch must never perform a partial set of writes.
+        $is_batch = array_key_exists(0, $body);
+        if ($is_batch) {
+            $limit = max(1, (int) apply_filters('ai_bridge_max_batch_size', self::DEFAULT_MAX_BATCH_SIZE));
+            if (count($body) > $limit) {
+                return self::respond(self::error(null, -32600, "Send at most {$limit} messages per batch."), 413);
+            }
+            $is_batch = array_keys($body) === range(0, count($body) - 1);
+        }
         $responses = [];
         foreach ($is_batch ? $body : [$body] as $message) {
             $response = self::dispatch($message);
@@ -176,14 +185,13 @@ class AI_Bridge_Server
         $duration = (int) round((microtime(true) - $started) * 1000);
 
         if (is_wp_error($outcome)) {
-            AI_Bridge_Logger::finish($log_id, 'error', $outcome->get_error_message(), $duration);
+            AI_Bridge_Logger::finish($log_id, 'error', $outcome->get_error_message(), $duration, $name);
             return self::result($id, self::tool_failure($outcome->get_error_message()));
         }
 
         $failed = ($name === 'php_execute' && is_array($outcome) && ($outcome['success'] ?? true) === false)
             || ($name === 'wp_cli' && is_array($outcome) && (!empty($outcome['timed_out']) || ($outcome['exit_code'] ?? -1) !== 0));
-        $failure_message = $failed ? (string) ($outcome['exception']['message'] ?? ($outcome['timed_out'] ?? false ? 'WP-CLI timed out.' : ($outcome['stderr'] ?? 'Execution failed.'))) : '';
-        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', $failure_message, $duration);
+        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', '', $duration, $name);
         $json_flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE;
         $text = (string) wp_json_encode($outcome, $json_flags);
         $max_bytes = (int) apply_filters('ai_bridge_max_response_bytes', self::DEFAULT_MAX_RESPONSE_BYTES);

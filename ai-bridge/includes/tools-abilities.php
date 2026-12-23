@@ -209,13 +209,12 @@ function ai_bridge_run_tool_as_ability($name, array $input)
         }
         $duration = (int) round((microtime(true) - $started) * 1000);
         if (is_wp_error($outcome)) {
-            AI_Bridge_Logger::finish($log_id, 'error', $outcome->get_error_message(), $duration);
+            AI_Bridge_Logger::finish($log_id, 'error', $outcome->get_error_message(), $duration, $name);
             return $outcome;
         }
         $failed = ($name === 'php_execute' && is_array($outcome) && ($outcome['success'] ?? true) === false)
             || ($name === 'wp_cli' && is_array($outcome) && (!empty($outcome['timed_out']) || ($outcome['exit_code'] ?? -1) !== 0));
-        $failure_message = $failed ? (string) ($outcome['exception']['message'] ?? ($outcome['timed_out'] ?? false ? 'WP-CLI timed out.' : ($outcome['stderr'] ?? 'Execution failed.'))) : '';
-        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', $failure_message, $duration);
+        AI_Bridge_Logger::finish($log_id, $failed ? 'error' : 'ok', '', $duration, $name);
         return $outcome;
     });
 }

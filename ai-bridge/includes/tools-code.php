@@ -4,8 +4,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-add_action('ai_bridge_register_tools', 'ai_bridge_register_code_tools');
-
 function ai_bridge_register_code_tools()
 {
     AI_Bridge_Tools::add('runtime_info', 'full', 'Inspect PHP process restrictions and WP-CLI availability without modifying the site. Reports the actual startup error when WP-CLI cannot run.', [], [], 'ai_bridge_runtime_info', false, true);

@@ -26,10 +26,11 @@ class AI_Bridge_Auth
 
     public static function has_scope($required)
     {
-        if (self::$context === null) {
+        $granted = self::$context['scope'] ?? null;
+        if (!is_string($granted) || !is_string($required) || !isset(self::SCOPES[$granted], self::SCOPES[$required])) {
             return false;
         }
-        return self::SCOPES[self::$context['scope']] >= self::SCOPES[$required];
+        return self::SCOPES[$granted] >= self::SCOPES[$required];
     }
 
     public static function user_is_allowed($user_id)
@@ -231,7 +232,8 @@ class AI_Bridge_Auth
             return null;
         }
         $live = AI_Bridge_Store::find_by_id($grace['credential_id']);
-        if (!$live || $live['kind'] !== 'oauth' || (!empty($live['refresh_expires']) && $live['refresh_expires'] < time())) {
+        if (!$live || $live['kind'] !== 'oauth' || (!empty($live['refresh_expires']) && $live['refresh_expires'] < time())
+            || !hash_equals((string) $live['refresh_hash'], (string) ($grace['new_refresh_hash'] ?? ''))) {
             return null;
         }
         return $live;
@@ -357,20 +359,26 @@ class AI_Bridge_Auth
 
     public static function revoke($id)
     {
+        // A concurrent revocation can have already removed the row. Only a failed DELETE needs a retry.
+        if ((string) $id === '' || !AI_Bridge_Store::delete_credential($id, true)) {
+            return false;
+        }
         if (class_exists('AI_Bridge_OAuth')) {
             AI_Bridge_OAuth::clear_grace_for_credential($id);
         }
-        AI_Bridge_Store::delete_credential($id);
+        return true;
     }
 
     public static function revoke_all()
     {
-        if (class_exists('AI_Bridge_OAuth')) {
-            foreach (array_keys(AI_Bridge_Store::credentials()) as $id) {
-                AI_Bridge_OAuth::clear_grace_for_credential($id);
-            }
+        $oauth_ids = class_exists('AI_Bridge_OAuth') ? AI_Bridge_Store::oauth_credential_ids() : [];
+        if (!AI_Bridge_Store::delete_all_credentials()) {
+            return false;
         }
-        return AI_Bridge_Store::delete_all_credentials();
+        foreach ($oauth_ids as $id) {
+            AI_Bridge_OAuth::clear_grace_for_credential($id);
+        }
+        return true;
     }
 
     private static function is_rate_limited()

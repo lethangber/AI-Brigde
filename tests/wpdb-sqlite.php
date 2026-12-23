@@ -97,6 +97,9 @@ function dbDelta($sql) { $GLOBALS['wpdb']->create($sql); }
 function wp_json_encode($data, $flags = 0) { return json_encode($data, $flags); }
 if (!function_exists('get_option')) {
     function get_option($key, $default = false) { return $GLOBALS['options'][$key] ?? $default; }
+    function add_option($key, $value, $unused = '', $autoload = null) {
+        return !isset($GLOBALS['options'][$key]) && update_option($key, $value, $autoload);
+    }
     function update_option($key, $value, $autoload = null) { $GLOBALS['options'][$key] = $value; return true; }
     function delete_option($key) { unset($GLOBALS['options'][$key]); return true; }
 }

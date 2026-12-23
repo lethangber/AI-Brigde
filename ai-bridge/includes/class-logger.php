@@ -77,10 +77,14 @@ class AI_Bridge_Logger
         return (int) $wpdb->insert_id;
     }
 
-    public static function finish($id, $status, $message, $duration_ms)
+    public static function finish($id, $status, $message, $duration_ms, $tool = '')
     {
         global $wpdb;
         if ($id > 0) {
+            // Exception messages, SQL errors and command output can repeat credentials.
+            if ($status === 'error' && in_array($tool, ['php_execute', 'wp_cli', 'db_query', 'db_execute'], true)) {
+                $message = 'Execution failed. See the tool response for details.';
+            }
             $wpdb->update(
                 self::table(),
                 ['status' => $status, 'message' => self::cut($message, 2000), 'duration_ms' => (int) $duration_ms],

@@ -22,7 +22,6 @@ function wp_remote_get($url, $args) {
     return $status === 0 ? new WP_Error('http_failed') : $status;
 }
 function wp_remote_retrieve_response_code($response) { return $response; }
-function ai_bridge_atomic_write($path, $content) { file_put_contents($path, $content); return true; }
 require dirname(__DIR__) . '/ai-bridge/includes/class-htaccess.php';
 function check($condition, $label) {
     if (!$condition) { fwrite(STDERR, 'FAIL: ' . $label . PHP_EOL); exit(1); }

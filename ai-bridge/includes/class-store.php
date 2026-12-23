@@ -116,6 +116,12 @@ class AI_Bridge_Store
 
     /* Credentials */
 
+    public static function credential_count()
+    {
+        global $wpdb;
+        return (int) $wpdb->get_var('SELECT COUNT(*) FROM ' . self::credentials_table());
+    }
+
     /**
      * @return array<string, array> Rows keyed by id.
      */
@@ -145,6 +151,28 @@ class AI_Bridge_Store
         return self::find_credential('refresh_hash', $hash);
     }
 
+    /**
+     * Revocation must distinguish a missing token from an unavailable credential store.
+     *
+     * @return string|null|false OAuth credential id, null if absent, or false on a database error.
+     */
+    public static function oauth_id_for_revocation($hash, $grace_id = null)
+    {
+        global $wpdb;
+        if ($grace_id !== null) {
+            $row = self::find_by_id($grace_id);
+        } else {
+            $row = self::find_by_token_hash($hash);
+            if (!$row && !$wpdb->last_error) {
+                $row = self::find_by_refresh_hash($hash);
+            }
+        }
+        if ($wpdb->last_error) {
+            return false;
+        }
+        return $row && $row['kind'] === 'oauth' ? $row['id'] : null;
+    }
+
     private static function find_credential($column, $hash)
     {
         global $wpdb;
@@ -171,6 +199,12 @@ class AI_Bridge_Store
         return $wpdb->query('DELETE FROM ' . self::credentials_table()) !== false;
     }
 
+    public static function oauth_credential_ids()
+    {
+        global $wpdb;
+        return $wpdb->get_col('SELECT id FROM ' . self::credentials_table() . " WHERE kind = 'oauth'") ?: [];
+    }
+
     public static function touch_credential($id, $time)
     {
         global $wpdb;
@@ -179,20 +213,44 @@ class AI_Bridge_Store
 
     /**
      * Replaces both hashes only if the refresh token is still the one presented, so a refresh token
-     * used twice at once yields one new pair, not two.
+     * used twice at once yields one new pair, not two. When publishing retry data, keep the
+     * winning update uncommitted until the retry can see that data. An overlapping UPDATE
+     * on InnoDB waits for the winner, then matches zero rows.
+     *
+     * @return bool|null True for the winner, false for a stale token, null on a database error.
      */
-    public static function rotate_credential($id, $old_refresh_hash, array $fields)
+    public static function rotate_credential($id, $old_refresh_hash, array $fields, ?callable $publish = null)
     {
         global $wpdb;
         $set = array_intersect_key($fields, array_flip(['token_hash', 'refresh_hash', 'expires', 'refresh_expires']));
-        $changed = $wpdb->update(self::credentials_table(), $set, ['id' => (string) $id, 'refresh_hash' => (string) $old_refresh_hash]);
-        return $changed === 1;
+        $where = ['id' => (string) $id, 'refresh_hash' => (string) $old_refresh_hash];
+        if ($publish === null) {
+            return $wpdb->update(self::credentials_table(), $set, $where) === 1;
+        }
+        if ($wpdb->query('BEGIN') === false) {
+            return null;
+        }
+        $committed = false;
+        try {
+            $changed = $wpdb->update(self::credentials_table(), $set, $where);
+            if ($changed !== 1) {
+                return $changed === false ? null : false;
+            }
+            $publish();
+            $committed = $wpdb->query('COMMIT') !== false;
+            return $committed ? true : null;
+        } finally {
+            if (!$committed) {
+                $wpdb->query('ROLLBACK');
+            }
+        }
     }
 
-    public static function delete_credential($id)
+    public static function delete_credential($id, $allow_missing = false)
     {
         global $wpdb;
-        return (bool) $wpdb->delete(self::credentials_table(), ['id' => (string) $id]);
+        $deleted = $wpdb->delete(self::credentials_table(), ['id' => (string) $id]);
+        return $deleted !== false && ($deleted > 0 || $allow_missing);
     }
 
     public static function delete_expired_oauth($now)

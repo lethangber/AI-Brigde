@@ -41,6 +41,16 @@ AI_Bridge_Store::touch_credential('a1', 999);
 check(AI_Bridge_Store::credentials()['a1']['last_used'] === 999 && AI_Bridge_Store::credentials()['b2']['last_used'] === 0, 'Marking one credential used leaves the others alone');
 
 $fields = ['token_hash' => str_repeat('e', 64), 'refresh_hash' => str_repeat('9', 64), 'expires' => 30, 'refresh_expires' => 40];
+check(AI_Bridge_Store::credential_count() === 3, 'Connection count matches the current credentials');
+try {
+    AI_Bridge_Store::rotate_credential('b2', str_repeat('c', 64), $fields, static function () {
+        throw new RuntimeException('fixture interrupted');
+    });
+    check(false, 'An interrupted publish cannot succeed');
+} catch (RuntimeException $error) {
+    check($error->getMessage() === 'fixture interrupted' && AI_Bridge_Store::find_by_refresh_hash(str_repeat('c', 64))['id'] === 'b2',
+        'An interrupted rotation rolls back so the old credential can retry');
+}
 // A request that read the row before the refresh still holds the old copy; its last_used write must not undo the rotation.
 check(AI_Bridge_Store::rotate_credential('b2', str_repeat('c', 64), $fields) === true, 'A refresh rotates both hashes');
 AI_Bridge_Store::touch_credential('b2', 1234);
@@ -51,6 +61,7 @@ check(AI_Bridge_Store::rotate_credential('b2', str_repeat('c', 64), ['token_hash
 AI_Bridge_Store::delete_expired_oauth(41);
 check(!isset(AI_Bridge_Store::credentials()['b2']) && isset(AI_Bridge_Store::credentials()['a1']), 'Expired OAuth credentials are pruned; tokens stay');
 check(AI_Bridge_Store::delete_credential('a1') === true && AI_Bridge_Store::delete_credential('a1') === false, 'Revoking deletes exactly one row');
+check(AI_Bridge_Store::delete_credential('a1', true) === true, 'An already removed row counts as success in idempotent mode');
 
 // Clients
 for ($i = 1; $i <= 4; $i++) {

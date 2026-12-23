@@ -1,11 +1,16 @@
 #!/bin/sh
 # Starts a throwaway WordPress, connects AI Bridge to it, runs e2e.mjs, then removes everything.
-# KEEP=1 leaves the site running for a look at the admin screens.
+# KEEP=1 leaves the site on 127.0.0.1:8089 for debugging.
 set -e
 cd "$(dirname "$0")"
 export MSYS_NO_PATHCONV=1
 
-[ -n "$KEEP" ] || trap 'docker compose down -v' EXIT
+if [ -n "$KEEP" ]; then
+  export AIB_INTERNAL_NETWORK=false
+else
+  export COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aib-tests-$$}"
+  trap 'docker compose down -v' EXIT
+fi
 docker compose up -d db wordpress
 
 url=http://localhost:8089
@@ -14,11 +19,15 @@ url=http://localhost:8089
 wp() { docker compose run --rm -T cli wp "$@" </dev/null; }
 
 echo "waiting for the site"
-until curl -s -m 5 "$url/wp-login.php" >/dev/null; do sleep 2; done
-until docker compose exec -T db healthcheck.sh --connect --innodb_initialized </dev/null >/dev/null 2>&1; do sleep 2; done
-until docker compose exec -T wordpress test -f wp-config.php </dev/null >/dev/null 2>&1; do sleep 2; done
+attempt=0
+until docker compose exec -T db healthcheck.sh --connect --innodb_initialized </dev/null >/dev/null 2>&1 &&
+      docker compose exec -T wordpress test -f wp-config.php </dev/null >/dev/null 2>&1; do
+  attempt=$((attempt + 1))
+  if [ "$attempt" -ge 60 ]; then echo "Test site did not start" >&2; exit 1; fi
+  sleep 2
+done
 
-# The site URL names the published port. The .htaccess tools call the site from inside the container, so Apache listens there too.
+# The client shares Apache's network namespace. The test site stays off the host network.
 docker compose exec -T wordpress sh -c "echo 'Listen 8089' >> /etc/apache2/ports.conf; sed -i 's/<VirtualHost \*:80>/<VirtualHost *:80 *:8089>/' /etc/apache2/sites-enabled/000-default.conf; apache2ctl graceful" </dev/null
 
 echo "installing"
@@ -36,4 +45,4 @@ content=$(token content)
 app=$(wp user application-password create admin e2e --porcelain | tail -n 1 | tr -d '\r')
 
 echo "running tests"
-node e2e.mjs "$url/wp-json/ai-bridge/v1/mcp" "$full" "$read" "$content" "$app"
+docker compose run --rm -T e2e node /tests/e2e.mjs "$url/wp-json/ai-bridge/v1/mcp" "$full" "$read" "$content" "$app"

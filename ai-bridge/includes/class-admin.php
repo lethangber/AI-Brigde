@@ -31,6 +31,7 @@ class AI_Bridge_Admin
         add_action('admin_post_ai_bridge_clear_log', [self::class, 'handle_clear_log']);
         add_action('admin_post_ai_bridge_export_log', [self::class, 'handle_export_log']);
         add_action('admin_post_ai_bridge_restore_backup', [self::class, 'handle_restore_backup']);
+        add_action('admin_post_ai_bridge_preview_backup', [self::class, 'handle_preview_backup']);
         add_action('admin_post_ai_bridge_delete_backup', [self::class, 'handle_delete_backup']);
         add_action('admin_post_ai_bridge_download_backup', [self::class, 'handle_download_backup']);
         add_action('admin_post_ai_bridge_check_update', [self::class, 'handle_check_update']);
@@ -148,9 +149,19 @@ class AI_Bridge_Admin
         exit;
     }
 
+    private static function guard_credential_creation($action)
+    {
+        self::guard($action);
+        nocache_headers();
+        header('Cache-Control: private, no-store');
+        if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !AI_Bridge_Auth::transport_is_secure()) {
+            wp_send_json_error(__('Create credentials with a secure POST request.', 'ai-bridge'), 403);
+        }
+    }
+
     public static function handle_create_token()
     {
-        self::guard('ai_bridge_create_token');
+        self::guard_credential_creation('ai_bridge_create_token');
 
         $label = sanitize_text_field(wp_unslash($_POST['label'] ?? ''));
         $scope = sanitize_key(wp_unslash($_POST['scope'] ?? 'read'));
@@ -162,36 +173,27 @@ class AI_Bridge_Admin
             $days > 0 ? time() + $days * DAY_IN_SECONDS : 0,
         );
         if (is_wp_error($token)) {
-            wp_die(esc_html($token->get_error_message()), 'AI Bridge', ['response' => 500]);
+            wp_send_json_error($token->get_error_message(), 500);
         }
 
-        // Shown once, on the next page load, to the person who created it.
-        AI_Bridge_Connect::store_secret('token', 'Bearer ' . $token);
-        self::redirect_to_tool('token');
+        // Only the creating tab receives the plaintext, never a transient or a redirect.
+        wp_send_json_success(['method' => 'token', 'header' => 'Bearer ' . $token, 'count' => AI_Bridge_Store::credential_count()]);
     }
 
     public static function handle_create_app_password()
     {
-        self::guard('ai_bridge_create_app_password');
+        self::guard_credential_creation('ai_bridge_create_app_password');
 
         $user = wp_get_current_user();
         if (!function_exists('wp_is_application_passwords_available_for_user') || !wp_is_application_passwords_available_for_user($user)) {
-            wp_die(esc_html__('Application Passwords are disabled for this account. Choose OAuth or an access token instead.', 'ai-bridge'), 'AI Bridge', ['response' => 403]);
+            wp_send_json_error(__('Application Passwords are disabled for this account. Choose OAuth or an access token instead.', 'ai-bridge'), 403);
         }
         $created = WP_Application_Passwords::create_new_application_password($user->ID, ['name' => 'AI Bridge ' . gmdate('Y-m-d H:i')]);
         if (is_wp_error($created)) {
-            wp_die(esc_html($created->get_error_message()));
+            wp_send_json_error($created->get_error_message(), 400);
         }
 
-        AI_Bridge_Connect::store_secret('app-password', 'Basic ' . base64_encode($user->user_login . ':' . $created[0]));
-        self::redirect_to_tool('app-password');
-    }
-
-    private static function redirect_to_tool($method)
-    {
-        $tool = sanitize_key(wp_unslash($_POST['tool'] ?? ''));
-        wp_safe_redirect(add_query_arg(['tool' => $tool, 'method' => $method], self::page_url('connect')));
-        exit;
+        wp_send_json_success(['method' => 'app-password', 'header' => 'Basic ' . base64_encode($user->user_login . ':' . $created[0])]);
     }
 
     public static function handle_check_update()
@@ -237,7 +239,9 @@ class AI_Bridge_Admin
     public static function handle_revoke_token()
     {
         self::guard('ai_bridge_revoke_token');
-        AI_Bridge_Auth::revoke(sanitize_key(wp_unslash($_POST['id'] ?? '')));
+        if (!AI_Bridge_Auth::revoke(sanitize_key(wp_unslash($_POST['id'] ?? '')))) {
+            self::set_flash('error', __('Could not confirm revocation. Check the connection and try again.', 'ai-bridge'));
+        }
         wp_safe_redirect(self::page_url('connections'));
         exit;
     }
@@ -245,8 +249,11 @@ class AI_Bridge_Admin
     public static function handle_revoke_all()
     {
         self::guard('ai_bridge_revoke_all');
-        AI_Bridge_Auth::revoke_all();
-        self::set_flash('ok', __('All tokens and OAuth connections were revoked.', 'ai-bridge'));
+        if (AI_Bridge_Auth::revoke_all()) {
+            self::set_flash('ok', __('All tokens and OAuth connections were revoked.', 'ai-bridge'));
+        } else {
+            self::set_flash('error', __('Could not revoke all connections. Tokens may still work. Check the database and try again.', 'ai-bridge'));
+        }
         wp_safe_redirect(self::page_url('connections'));
         exit;
     }
@@ -270,6 +277,27 @@ class AI_Bridge_Admin
         header('Content-Disposition: attachment; filename="ai-bridge-log-' . gmdate('Y-m-d') . '.json"');
         echo wp_json_encode($rows, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
         exit;
+    }
+
+    public static function handle_preview_backup()
+    {
+        self::guard('ai_bridge_preview_backup');
+        nocache_headers();
+        header('Cache-Control: private, no-store');
+        $preview = AI_Bridge_Backup::preview(sanitize_text_field(wp_unslash($_POST['id'] ?? '')));
+        if (is_wp_error($preview)) {
+            wp_send_json_error($preview->get_error_message(), 400);
+        }
+        if (!empty($preview['binary'])) {
+            wp_send_json_success(['message' => __('Binary file — diff preview unavailable.', 'ai-bridge')]);
+        }
+        if (!empty($preview['too_large'])) {
+            wp_send_json_success(['message' => __('File is larger than 64 KB — diff preview omitted.', 'ai-bridge')]);
+        }
+        if (!empty($preview['identical'])) {
+            wp_send_json_success(['message' => __('Identical to the current file on disk.', 'ai-bridge')]);
+        }
+        wp_send_json_success(['diff' => $preview['diff']]);
     }
 
     public static function handle_restore_backup()
@@ -359,7 +387,8 @@ class AI_Bridge_Admin
         $tab = self::current_tab();
         $enabled = AI_Bridge_Auth::is_enabled();
         $forced_off = defined('AI_BRIDGE_DISABLE') && AI_BRIDGE_DISABLE;
-        $connections = AI_Bridge_Auth::all();
+        $connections = $tab === 'connections' ? AI_Bridge_Auth::all() : null;
+        $connection_count = $connections === null ? AI_Bridge_Store::credential_count() : count($connections);
         $flash = self::take_flash();
         $tabs = [
             'connect' => __('Connect an AI app', 'ai-bridge'),
@@ -400,13 +429,13 @@ class AI_Bridge_Admin
                 <div class="aib-notice is-error"><p><?php esc_html_e('This site is not on HTTPS, so connections will be refused.', 'ai-bridge'); ?></p></div>
             <?php endif; ?>
 
-            <?php self::render_stats($connections); ?>
+            <?php self::render_stats($connection_count); ?>
 
             <nav class="nav-tab-wrapper aib-tabs" aria-label="<?php esc_attr_e('AI Bridge sections', 'ai-bridge'); ?>">
                 <?php foreach ($tabs as $key => $label) : ?>
                     <a href="<?php echo esc_url(self::page_url($key)); ?>" class="nav-tab<?php echo $tab === $key ? ' nav-tab-active' : ''; ?>"<?php echo $tab === $key ? ' aria-current="page"' : ''; ?>>
                         <?php echo esc_html($label); ?>
-                        <?php if ($key === 'connections') : ?><span class="count"><?php echo (int) count($connections); ?></span><?php endif; ?>
+                        <?php if ($key === 'connections') : ?><span class="count" data-aib-connections><?php echo (int) $connection_count; ?></span><?php endif; ?>
                     </a>
                 <?php endforeach; ?>
             </nav>
@@ -442,12 +471,12 @@ class AI_Bridge_Admin
         <?php
     }
 
-    private static function render_stats(array $connections)
+    private static function render_stats($connection_count)
     {
         $stats = AI_Bridge_Logger::stats();
         ?>
         <dl class="aib-stats">
-            <div class="aib-stat"><dt><?php esc_html_e('Connections', 'ai-bridge'); ?></dt><dd><?php echo (int) count($connections); ?></dd></div>
+            <div class="aib-stat"><dt><?php esc_html_e('Connections', 'ai-bridge'); ?></dt><dd data-aib-connections><?php echo (int) $connection_count; ?></dd></div>
             <div class="aib-stat"><dt><?php esc_html_e('Calls in 24 hours', 'ai-bridge'); ?></dt><dd><?php echo (int) $stats['calls']; ?></dd></div>
             <div class="aib-stat"><dt><?php esc_html_e('Errors in 24 hours', 'ai-bridge'); ?></dt><dd><?php echo (int) $stats['errors']; ?></dd></div>
             <div class="aib-stat"><dt><?php esc_html_e('Last call', 'ai-bridge'); ?></dt><dd>
@@ -486,7 +515,7 @@ class AI_Bridge_Admin
                 __('Revoke all', 'ai-bridge'),
                 'secondary',
                 [],
-                __('Revoke every access token and OAuth connection? All connected AI apps will lose access immediately.', 'ai-bridge'),
+                __('Revoke every access token and OAuth connection? Application Passwords will still work.', 'ai-bridge'),
             ); ?>
         </div>
         <table class="widefat striped">
@@ -520,7 +549,7 @@ class AI_Bridge_Admin
                             <?php echo esc_html(wp_date(get_option('date_format'), $expires)); ?>
                         <?php endif; ?>
                     </td>
-                    <td><?php self::action_form('ai_bridge_revoke_token', __('Revoke', 'ai-bridge'), 'link-delete', ['id' => $id]); ?></td>
+                    <td><?php self::action_form('ai_bridge_revoke_token', __('Revoke', 'ai-bridge'), 'link-delete', ['id' => $id], __('Revoke this connection?', 'ai-bridge')); ?></td>
                 </tr>
             <?php endforeach; ?>
             </tbody>
@@ -659,7 +688,11 @@ class AI_Bridge_Admin
         <p class="description"><?php printf(esc_html__('Automatic backups before file writes/deletes and database exports. Kept for %d days.', 'ai-bridge'), class_exists('AI_Bridge_Backup') ? (int) AI_Bridge_Backup::RETENTION_DAYS : 14); ?></p>
         <?php if ($file_backups) : ?>
             <h2><?php esc_html_e('File backups', 'ai-bridge'); ?></h2>
-            <table class="widefat striped">
+            <table class="widefat striped" id="aib-file-backups"
+                   data-url="<?php echo esc_url(admin_url('admin-post.php')); ?>"
+                   data-nonce="<?php echo esc_attr(wp_create_nonce('ai_bridge_preview_backup')); ?>"
+                   data-loading="<?php echo esc_attr(__('Loading preview…', 'ai-bridge')); ?>"
+                   data-error="<?php echo esc_attr(__('Preview failed. Close and reopen to retry.', 'ai-bridge')); ?>">
                 <thead><tr>
                     <th scope="col"><?php esc_html_e('File', 'ai-bridge'); ?></th>
                     <th scope="col"><?php esc_html_e('Created', 'ai-bridge'); ?></th>
@@ -668,41 +701,14 @@ class AI_Bridge_Admin
                 </tr></thead>
                 <tbody>
                 <?php foreach ($file_backups as $row) : ?>
-                    <?php
-                    $preview = (class_exists('AI_Bridge_Backup') && method_exists('AI_Bridge_Backup', 'preview'))
-                        ? AI_Bridge_Backup::preview((string) $row['id'])
-                        : null;
-                    ?>
                     <tr>
                         <td>
                             <code><?php echo esc_html((string) ($row['path'] ?? '')); ?></code><br>
                             <small><?php echo esc_html((string) $row['id']); ?></small>
-                            <?php if (is_array($preview)) : ?>
-                                <details class="aib-diff-details">
-                                    <summary><?php esc_html_e('Preview diff vs current file', 'ai-bridge'); ?></summary>
-                                    <?php if (!empty($preview['binary'])) : ?>
-                                        <p class="description"><?php esc_html_e('Binary file — diff preview unavailable.', 'ai-bridge'); ?></p>
-                                    <?php elseif (!empty($preview['too_large'])) : ?>
-                                        <p class="description"><?php esc_html_e('File is larger than 64 KB — diff preview omitted.', 'ai-bridge'); ?></p>
-                                    <?php elseif (!empty($preview['identical'])) : ?>
-                                        <p class="description"><?php esc_html_e('Identical to the current file on disk.', 'ai-bridge'); ?></p>
-                                    <?php else : ?>
-                                        <pre class="aib-diff"><?php
-                                        foreach (explode("\n", (string) ($preview['diff'] ?? '')) as $diff_line) {
-                                            if (strpos($diff_line, '+ ') === 0) {
-                                                echo '<span class="aib-diff-add">' . esc_html($diff_line) . '</span>';
-                                            } elseif (strpos($diff_line, '- ') === 0) {
-                                                echo '<span class="aib-diff-del">' . esc_html($diff_line) . '</span>';
-                                            } elseif (strpos($diff_line, '@@ ') === 0) {
-                                                echo '<span class="aib-diff-hunk">' . esc_html($diff_line) . '</span>';
-                                            } else {
-                                                echo '<span class="aib-diff-ctx">' . esc_html($diff_line) . '</span>';
-                                            }
-                                        }
-                                        ?></pre>
-                                    <?php endif; ?>
-                                </details>
-                            <?php endif; ?>
+                            <details class="aib-diff-details" data-id="<?php echo esc_attr($row['id']); ?>">
+                                <summary><?php esc_html_e('Preview diff vs current file', 'ai-bridge'); ?></summary>
+                                <div role="status" aria-live="polite"></div>
+                            </details>
                         </td>
                         <td><?php echo esc_html(wp_date('Y-m-d H:i:s', (int) ($row['time'] ?? 0))); ?></td>
                         <td><?php echo esc_html($format_bytes($row['size'] ?? 0)); ?></td>

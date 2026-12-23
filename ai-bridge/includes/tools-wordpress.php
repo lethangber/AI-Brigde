@@ -4,8 +4,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-add_action('ai_bridge_register_tools', 'ai_bridge_register_wordpress_tools');
-
 function ai_bridge_register_wordpress_tools()
 {
     AI_Bridge_Tools::add('site_info', 'read', 'Overview of the site: versions, paths, theme, plugins, post types, and what this connection may do. Call this first.', [], [], 'ai_bridge_site_info');
@@ -744,24 +742,68 @@ function ai_bridge_media_sideload($args)
     require_once ABSPATH . 'wp-admin/includes/image.php';
 
     $url = (string) $args['url'];
-    $temp = download_url($url, 120);
-    if (is_wp_error($temp)) {
-        return $temp;
+    $name = sanitize_file_name((string) ($args['filename'] ?? basename((string) wp_parse_url($url, PHP_URL_PATH))));
+    if ($name === '') {
+        return new WP_Error('invalid_filename', 'Supply a filename for this URL.');
     }
-
     $max = (int) apply_filters('ai_bridge_max_upload_bytes', 20 * MB_IN_BYTES);
-    $size = @filesize($temp);
-    if ($size !== false && $max > 0 && $size > $max) {
-        @unlink($temp);
-        return new WP_Error('file_too_large', sprintf('Downloaded file is %d bytes; the limit is %d.', $size, $max));
+    $temp = wp_tempnam($name);
+    if (!$temp) {
+        return new WP_Error('write_failed', 'Could not create a temporary download file.');
     }
 
-    $name = (string) ($args['filename'] ?? basename((string) wp_parse_url($url, PHP_URL_PATH)));
-    $file = ['name' => sanitize_file_name($name), 'tmp_name' => $temp];
-    $id = media_handle_sideload($file, (int) ($args['attach_to'] ?? 0), $args['title'] ?? null);
-    if (is_wp_error($id)) {
-        @unlink($temp);
-        return $id;
+    try {
+        $request = [
+            'timeout' => 120,
+            'stream' => true,
+            'filename' => $temp,
+            'headers' => ['Accept-Encoding' => 'identity'],
+        ];
+        if ($max > 0 && $max < PHP_INT_MAX) {
+            // A capped response can still be HTTP 200. One extra byte distinguishes it from an exact fit.
+            $request['limit_response_size'] = $max + 1;
+        }
+        $response = wp_safe_remote_get($url, $request);
+        if (is_wp_error($response)) {
+            return $response;
+        }
+        $status = (int) wp_remote_retrieve_response_code($response);
+        if ($status !== 200) {
+            return new WP_Error('download_failed', sprintf('Media download returned HTTP %d.', $status));
+        }
+
+        clearstatcache(true, $temp);
+        $size = @filesize($temp);
+        if ($size === false || $size === 0) {
+            return new WP_Error('download_failed', 'The downloaded file is empty or unreadable.');
+        }
+        if ($max > 0 && $size > $max) {
+            return new WP_Error('file_too_large', sprintf('The download exceeds the limit of %d bytes.', $max));
+        }
+        $length = wp_remote_retrieve_header($response, 'content-length');
+        if ($length !== '' && (!is_scalar($length) || !preg_match('/^\d+$/D', (string) $length) || (int) $length !== $size)) {
+            return new WP_Error('download_failed', 'The downloaded size does not match Content-Length.');
+        }
+        // Keep the optional integrity check used by WordPress download_url().
+        $md5 = wp_remote_retrieve_header($response, 'content-md5');
+        if ($md5) {
+            if (!is_string($md5)) {
+                return new WP_Error('download_failed', 'Invalid Content-MD5 header.');
+            }
+            $verified = verify_file_md5($temp, $md5);
+            if (is_wp_error($verified)) {
+                return $verified;
+            }
+        }
+        $file = ['name' => $name, 'tmp_name' => $temp];
+        $id = media_handle_sideload($file, (int) ($args['attach_to'] ?? 0), $args['title'] ?? null);
+        if (is_wp_error($id)) {
+            return $id;
+        }
+    } finally {
+        if (is_file($temp)) {
+            @unlink($temp);
+        }
     }
 
     if (isset($args['alt'])) {

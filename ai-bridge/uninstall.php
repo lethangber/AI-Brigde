@@ -4,30 +4,22 @@ if (!defined('WP_UNINSTALL_PLUGIN')) {
     exit;
 }
 
+require_once __DIR__ . '/includes/class-backup.php';
+
 function ai_bridge_uninstall_site()
 {
     global $wpdb;
 
-    $backup_dir = '';
-    $custom_dir = defined('AI_BRIDGE_BACKUP_DIR') && AI_BRIDGE_BACKUP_DIR;
-    if ($custom_dir) {
-        $backup_dir = rtrim((string) AI_BRIDGE_BACKUP_DIR, '/\\');
-    } else {
-        $key = get_option('ai_bridge_backup_key');
-        if ($key) {
-            // Backups can hold wp-config.php and database dumps, so they must not outlive the plugin.
-            $backup_dir = WP_CONTENT_DIR . '/ai-bridge-backups-' . $key;
+    // Keep access controls in place if any archives survived deletion. Never own a custom folder.
+    AI_Bridge_Backup::remove_archives(null);
+    if (!defined('AI_BRIDGE_BACKUP_DIR') || !AI_BRIDGE_BACKUP_DIR) {
+        $backup_dir = AI_Bridge_Backup::dir(false);
+        $files = is_string($backup_dir) && $backup_dir !== '' && is_dir($backup_dir) ? scandir($backup_dir) : false;
+        if ($files !== false && !array_diff($files, ['.', '..', '.htaccess', 'index.php'])) {
+            @unlink($backup_dir . '/.htaccess');
+            @unlink($backup_dir . '/index.php');
+            @rmdir($backup_dir);
         }
-    }
-    if ($backup_dir !== '' && is_dir($backup_dir)) {
-        foreach (array_diff(scandir($backup_dir) ?: [], ['.', '..']) as $file) {
-            // When using a custom folder, remove only AI Bridge backup files to avoid deleting unrelated files.
-            if ($custom_dir && !preg_match('/^(\d{8}-\d{6}-[0-9a-f]{8}\.(bak|json)|db-\d{8}-\d{6}-[0-9a-f]{8}\.sql\.bak(\.tmp)?|\.htaccess|index\.php)$/', $file)) {
-                continue;
-            }
-            @unlink($backup_dir . '/' . $file);
-        }
-        @rmdir($backup_dir);
     }
 
     foreach (['ai_bridge_enabled', 'ai_bridge_tokens', 'ai_bridge_oauth_clients', 'ai_bridge_backup_key', 'ai_bridge_db_version', 'ai_bridge_share_abilities', 'ai_bridge_disable_php_exec', 'ai_bridge_disable_wp_cli'] as $option) {

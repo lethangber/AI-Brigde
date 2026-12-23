@@ -106,6 +106,12 @@ AI_Bridge_Logger::install();
 $_SERVER['REMOTE_ADDR'] = '198.51.100.10';
 
 // 1. OAuth TTLs and concurrent refresh grace window
+AI_Bridge_Auth::run_as(['scope' => 'full'], static function () {
+    check(!AI_Bridge_Auth::has_scope('unknown'), 'Unknown scope requirements fail closed even for Full');
+});
+AI_Bridge_Auth::run_as(['scope' => 'unknown'], static function () {
+    check(!AI_Bridge_Auth::has_scope('read'), 'Invalid credential scopes do not grant access');
+});
 check(AI_Bridge_OAuth::access_ttl() === DAY_IN_SECONDS, 'Default OAuth access token TTL is 24 hours');
 check(AI_Bridge_OAuth::refresh_ttl() === 90 * DAY_IN_SECONDS, 'Default OAuth refresh token TTL is 90 days');
 
@@ -147,6 +153,7 @@ check(AI_Bridge_Logger::count_filtered(['tool' => 'auth_failed']) === 1, 'Wrong 
 $r1 = AI_Bridge_OAuth::handle_token(new WP_REST_Request('POST', [], ['grant_type' => 'refresh_token', 'refresh_token' => 'aib_refresh_1']));
 check($r1->status === 200 && !empty($r1->data['access_token']) && !empty($r1->data['refresh_token']), 'Refresh succeeds when public client omits client_id');
 check(AI_Bridge_Store::client('c_active')['last_used'] >= time() - 5, 'Refresh updates client last_used timestamp');
+check(!get_transient('ai_bridge_grace_access_' . AI_Bridge_Auth::hash('aib_access_1')), 'Rotation never reactivates an expired access token');
 
 // Verify grace transient contains NO plaintext access or refresh token
 $grace_key = 'ai_bridge_grace_refresh_' . AI_Bridge_Auth::hash('aib_refresh_1');
@@ -173,6 +180,12 @@ check($r1_stale->status === 400 && $r1_stale->data['error'] === 'invalid_grant',
 // 3. In-flight access token grace window + instant revocation
 $grace_access_ok = AI_Bridge_Auth::authenticate(new WP_REST_Request('POST', ['authorization' => 'Bearer ' . $r1->data['access_token']]));
 check($grace_access_ok === true, 'Previous access token stays valid briefly during grace window for in-flight requests');
+$access_key = 'ai_bridge_grace_access_' . AI_Bridge_Auth::hash($r1->data['access_token']);
+$saved = $GLOBALS['transients'][$access_key];
+$GLOBALS['transients'][$access_key]['new_refresh_hash'] = 'superseded';
+$stale_access = AI_Bridge_Auth::authenticate(new WP_REST_Request('POST', ['authorization' => 'Bearer ' . $r1->data['access_token']]));
+check(is_wp_error($stale_access), 'An obsolete grace record cannot authenticate after a later rotation');
+$GLOBALS['transients'][$access_key] = $saved;
 
 // Revoking via the OLD grace refresh token still revokes the live credential and kills both tokens immediately
 $rev = AI_Bridge_OAuth::handle_revoke(new WP_REST_Request('POST', [], ['token' => $r1->data['refresh_token']]));
@@ -208,6 +221,13 @@ unset($_SERVER['REDIRECT_REDIRECT_HTTP_AUTHORIZATION']);
 check($redir_auth === true, 'read_bearer_token falls back to REDIRECT_REDIRECT_HTTP_AUTHORIZATION');
 
 // 6. Forward-compatible MCP-Protocol-Version handling
+$ping = ['jsonrpc' => '2.0', 'id' => 1, 'method' => 'ping'];
+$GLOBALS['filters_map']['ai_bridge_max_batch_size'] = static function () { return 2; };
+$batch = AI_Bridge_Server::handle(new WP_REST_Request('POST', [], [], json_encode([$ping, $ping])));
+check($batch->status === 200 && count($batch->data) === 2, 'A batch exactly at the configured limit works');
+$batch = AI_Bridge_Server::handle(new WP_REST_Request('POST', [], [], json_encode([$ping, $ping, $ping])));
+check($batch->status === 413 && $batch->data['error']['code'] === -32600, 'An oversized batch is rejected as a whole');
+unset($GLOBALS['filters_map']['ai_bridge_max_batch_size']);
 $r_future = AI_Bridge_Server::handle(new WP_REST_Request('POST', ['mcp_protocol_version' => '2026-06-01'], [], json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'ping'])));
 check($r_future->status === 200 && ($r_future->headers['MCP-Protocol-Version'] ?? '') === AI_Bridge_Server::PROTOCOL_VERSIONS[0], 'Future MCP-Protocol-Version date negotiates down to latest supported version');
 $r_old = AI_Bridge_Server::handle(new WP_REST_Request('POST', ['mcp_protocol_version' => '1999-01-01'], [], json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'ping'])));

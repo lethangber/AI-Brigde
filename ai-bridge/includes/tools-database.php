@@ -4,8 +4,6 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-add_action('ai_bridge_register_tools', 'ai_bridge_register_database_tools');
-
 function ai_bridge_register_database_tools()
 {
     AI_Bridge_Tools::add('db_tables', 'read', 'List database tables with engine, row estimate and size.', [], [], 'ai_bridge_db_tables');
@@ -24,7 +22,7 @@ function ai_bridge_register_database_tools()
         'allow_destructive' => ['type' => 'boolean'],
     ], ['sql'], 'ai_bridge_db_execute', true);
 
-    AI_Bridge_Tools::add('db_export', 'full', 'Dump tables to a .sql file in the private backup folder. Returns its path.', [
+    AI_Bridge_Tools::add('db_export', 'full', 'Dump tables to a .sql.bak file in the private backup folder. Returns its path and warns about tables outside the InnoDB snapshot.', [
         'tables' => ['type' => 'array', 'items' => ['type' => 'string'], 'minItems' => 1],
     ], ['tables'], 'ai_bridge_db_export');
 
@@ -254,40 +252,95 @@ function ai_bridge_db_export($args)
         return $dir;
     }
 
-    $quoted = [];
-    foreach ($args['tables'] as $table) {
-        $known = ai_bridge_db_known_table((string) $table);
-        if (is_wp_error($known)) {
-            return $known;
-        }
-        $quoted[] = $known;
-    }
-
     if (function_exists('set_time_limit')) {
         @set_time_limit(300);
     }
 
     $file = $dir . '/db-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(4)) . '.sql.bak';
     $temp = $file . '.tmp';
-    $handle = fopen($temp, 'w');
-    if (!$handle) {
-        return new WP_Error('export_failed', 'Could not create: ' . $file);
-    }
-    $write_line = static function ($line) use ($handle) {
-        if (fwrite($handle, $line) === false) {
-            throw new RuntimeException('Could not write to export file.');
+    $handle = null;
+    $suppress = $wpdb->suppress_errors(true);
+    try {
+        // Check the whole selection once. A transaction cannot protect MyISAM tables.
+        $names = array_values(array_unique(array_map('strval', $args['tables'])));
+        if (!$names) {
+            return new WP_Error('unknown_table', 'Select at least one table.');
         }
-    };
+        $placeholders = implode(', ', array_fill(0, count($names), '%s'));
+        $metadata = $wpdb->get_results($wpdb->prepare(
+            "SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ({$placeholders})",
+            ...$names
+        ), ARRAY_A);
+        if (!is_array($metadata) || $wpdb->last_error !== '') {
+            throw new RuntimeException($wpdb->last_error ?: 'Could not inspect the selected tables.');
+        }
+        $engines = array_column($metadata, 'ENGINE', 'TABLE_NAME');
+        $quoted = [];
+        $outside_snapshot = [];
+        foreach ($names as $name) {
+            if (!array_key_exists($name, $engines)) {
+                return new WP_Error('unknown_table', 'No such table: ' . $name);
+            }
+            if (empty($engines[$name])) {
+                return new WP_Error('export_failed', 'Cannot export a view as a table: ' . $name);
+            }
+            if (strcasecmp($engines[$name], 'InnoDB') !== 0) {
+                $outside_snapshot[] = $name;
+            }
+            $quoted[] = '`' . str_replace('`', '``', $name) . '`';
+        }
+
+        $handle = @fopen($temp, 'xb');
+        if (!$handle) {
+            return new WP_Error('export_failed', 'Could not create the temporary export file.');
+        }
+        if ($wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') === false
+            || $wpdb->query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') === false) {
+            throw new RuntimeException('Could not start a consistent read-only snapshot.');
+        }
+        try {
+            $stats = ai_bridge_db_write_export($handle, $quoted, $outside_snapshot);
+        } finally {
+            if ($wpdb->query('ROLLBACK') === false) {
+                throw new RuntimeException('Could not end the database snapshot.');
+            }
+        }
+        if (!@fflush($handle) || !@fclose($handle) || @filesize($temp) !== $stats['bytes']) {
+            throw new RuntimeException('Could not verify the completed export file.');
+        }
+        if (!@rename($temp, $file)) {
+            throw new RuntimeException('Could not publish the completed export file.');
+        }
+        return ['file' => wp_normalize_path($file), 'tables' => count($quoted)] + $stats;
+    } catch (Throwable $e) {
+        if (is_resource($handle)) {
+            @fclose($handle);
+        }
+        if ($handle !== null && $handle !== false) {
+            @unlink($temp);
+        }
+        return new WP_Error('export_failed', 'Database export failed: ' . $e->getMessage());
+    } finally {
+        $wpdb->suppress_errors($suppress);
+    }
+}
+
+/**
+ * Write a snapshot to a temporary file. The caller owns the transaction and the stream.
+ */
+function ai_bridge_db_write_export($handle, array $quoted, array $outside_snapshot)
+{
+    global $wpdb;
 
     $total = 0;
-    $in_snapshot = false;
-    $suppress = $wpdb->suppress_errors(true);
-    if ($wpdb->query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ') !== false && $wpdb->query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY') !== false) {
-        $in_snapshot = true;
-    } elseif ($wpdb->query('START TRANSACTION READ ONLY') !== false) {
-        $in_snapshot = true;
-    }
-    $wpdb->suppress_errors($suppress);
+    $bytes = 0;
+    $write_line = static function ($line) use ($handle, &$bytes) {
+        $size = strlen($line);
+        if (@fwrite($handle, $line) !== $size) {
+            throw new RuntimeException('Incomplete write to the export file.');
+        }
+        $bytes += $size;
+    };
 
     $format_row = static function (array $row, array $binary_flags) use ($wpdb) {
         $values = [];
@@ -303,94 +356,73 @@ function ai_bridge_db_export($args)
         return '(' . implode(',', $values) . ')';
     };
 
-    try {
-        $write_line("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n");
-        foreach ($quoted as $table) {
-            $create = $wpdb->get_row("SHOW CREATE TABLE {$table}", ARRAY_N);
-            if ($wpdb->last_error !== '' || !$create || !isset($create[1])) {
-                throw new RuntimeException($wpdb->last_error ?: 'SHOW CREATE TABLE failed for ' . $table);
-            }
-            $write_line("\nDROP TABLE IF EXISTS {$table};\n" . $create[1] . ";\n");
+    $stats = [];
+    if ($outside_snapshot) {
+        $warning = 'Non-InnoDB tables may change during export. Pause writes to these tables for a consistent backup.';
+        $write_line("-- WARNING: " . $warning . "\n");
+        $stats['warnings'] = [$warning];
+        $stats['non_innodb_tables'] = $outside_snapshot;
+    }
+    $write_line("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n");
+    foreach ($quoted as $table) {
+        $create = $wpdb->get_row("SHOW CREATE TABLE {$table}", ARRAY_N);
+        if ($wpdb->last_error !== '' || empty($create[1])) {
+            throw new RuntimeException($wpdb->last_error ?: 'SHOW CREATE TABLE failed for ' . $table);
+        }
+        $write_line("\nDROP TABLE IF EXISTS {$table};\n" . $create[1] . ";\n");
 
-            $cols = $wpdb->get_results("SHOW COLUMNS FROM {$table}", ARRAY_A) ?: [];
-            $binary_flags = array_map(static function ($col) {
-                return (bool) preg_match('/\b(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit)\b/i', (string) ($col['Type'] ?? ''));
-            }, $cols);
+        $cols = $wpdb->get_results("SHOW COLUMNS FROM {$table}", ARRAY_A);
+        if ($wpdb->last_error !== '' || !$cols) {
+            throw new RuntimeException($wpdb->last_error ?: 'SHOW COLUMNS failed for ' . $table);
+        }
+        $binary_flags = array_map(static function ($col) {
+            return (bool) preg_match('/\b(binary|varbinary|tinyblob|blob|mediumblob|longblob|bit)\b/i', (string) ($col['Type'] ?? ''));
+        }, $cols);
 
-            $batch = [];
-            $flush_batch = static function () use (&$batch, $table, $write_line) {
-                if (!$batch) {
-                    return;
-                }
-                $write_line("INSERT INTO {$table} VALUES " . implode(',', $batch) . ";\n");
-                $batch = [];
-            };
-
-            // Use primary-key cursor pagination when a single integer PK exists to avoid O(N^2) OFFSET scans.
-            $pk_col = ai_bridge_db_single_int_pk($table);
+        // SHOW COLUMNS also identifies a single integer key. No extra metadata round trips.
+        $primary = array_values(array_filter($cols, static function ($col) {
+            return ($col['Key'] ?? '') === 'PRI';
+        }));
+        $pk_col = count($primary) === 1 && preg_match('/^(tiny|small|medium|big)?int\b/i', $primary[0]['Type'])
+            ? $primary[0]['Field'] : null;
+        $pk_quoted = $pk_col !== null ? '`' . str_replace('`', '``', $pk_col) . '`' : '';
+        $last_pk = null;
+        $offset = 0;
+        $batch = [];
+        do {
             if ($pk_col !== null) {
-                $pk_quoted = '`' . str_replace('`', '``', $pk_col) . '`';
-                $last_pk = null;
-                do {
-                    // $last_pk is validated as an integer string so BIGINT UNSIGNED values > PHP_INT_MAX stay exact.
-                    $sql = $last_pk === null
-                        ? $wpdb->prepare("SELECT * FROM {$table} ORDER BY {$pk_quoted} ASC LIMIT %d", 500)
-                        : $wpdb->prepare("SELECT * FROM {$table} WHERE {$pk_quoted} > {$last_pk} ORDER BY {$pk_quoted} ASC LIMIT %d", 500);
-                    $rows = $wpdb->get_results($sql, ARRAY_A);
-                    if ($wpdb->last_error !== '') {
-                        throw new RuntimeException($wpdb->last_error);
-                    }
-                    foreach ($rows ?: [] as $row) {
-                        $pk_val = (string) ($row[$pk_col] ?? '');
-                        if (!preg_match('/^-?\d+$/', $pk_val)) {
-                            throw new RuntimeException('Non-integer primary key value encountered in ' . $table);
-                        }
-                        $last_pk = $pk_val;
-                        $batch[] = $format_row($row, $binary_flags);
-                        $total++;
-                        if (count($batch) >= 100) {
-                            $flush_batch();
-                        }
-                    }
-                } while ($rows && count($rows) === 500);
+                // Keep BIGINT UNSIGNED cursors as validated strings even above PHP_INT_MAX.
+                $where = $last_pk === null ? '' : " WHERE {$pk_quoted} > {$last_pk}";
+                $sql = "SELECT * FROM {$table}{$where} ORDER BY {$pk_quoted} ASC LIMIT 500";
             } else {
-                $offset = 0;
-                do {
-                    $rows = $wpdb->get_results($wpdb->prepare("SELECT * FROM {$table} LIMIT %d OFFSET %d", 500, $offset), ARRAY_N);
-                    if ($wpdb->last_error !== '') {
-                        throw new RuntimeException($wpdb->last_error);
-                    }
-                    foreach ($rows ?: [] as $row) {
-                        $batch[] = $format_row($row, $binary_flags);
-                        $total++;
-                        if (count($batch) >= 100) {
-                            $flush_batch();
-                        }
-                    }
-                    $offset += 500;
-                } while ($rows && count($rows) === 500);
+                $sql = "SELECT * FROM {$table} LIMIT 500 OFFSET {$offset}";
             }
-            $flush_batch();
+            $rows = $wpdb->get_results($sql, ARRAY_A);
+            if ($wpdb->last_error !== '' || !is_array($rows)) {
+                throw new RuntimeException($wpdb->last_error ?: 'Could not read rows from ' . $table);
+            }
+            foreach ($rows as $row) {
+                if ($pk_col !== null) {
+                    $last_pk = (string) ($row[$pk_col] ?? '');
+                    if (!preg_match('/^-?\d+$/D', $last_pk)) {
+                        throw new RuntimeException('Non-integer primary key value encountered in ' . $table);
+                    }
+                }
+                $batch[] = $format_row($row, $binary_flags);
+                $total++;
+                if (count($batch) === 100) {
+                    $write_line("INSERT INTO {$table} VALUES " . implode(',', $batch) . ";\n");
+                    $batch = [];
+                }
+            }
+            $offset += count($rows);
+        } while (count($rows) === 500);
+        if ($batch) {
+            $write_line("INSERT INTO {$table} VALUES " . implode(',', $batch) . ";\n");
         }
-        $write_line("\nSET FOREIGN_KEY_CHECKS=1;\n");
-    } catch (Throwable $e) {
-        fclose($handle);
-        @unlink($temp);
-        if ($in_snapshot) {
-            $wpdb->query('ROLLBACK');
-        }
-        return new WP_Error('export_failed', 'Database export failed: ' . $e->getMessage());
     }
-    if ($in_snapshot) {
-        $wpdb->query('ROLLBACK');
-    }
-    fclose($handle);
-    if (!@rename($temp, $file)) {
-        @unlink($temp);
-        return new WP_Error('export_failed', 'Could not finalize export file: ' . $file);
-    }
-
-    return ['file' => wp_normalize_path($file), 'bytes' => filesize($file), 'rows' => $total, 'tables' => count($quoted)];
+    $write_line("\nSET FOREIGN_KEY_CHECKS=1;\n");
+    return ['bytes' => $bytes, 'rows' => $total] + $stats;
 }
 
 /**

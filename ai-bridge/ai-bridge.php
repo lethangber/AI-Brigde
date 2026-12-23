@@ -2,7 +2,7 @@
 /**
  * Plugin Name: AI Bridge
  * Description: MCP server that lets AI agents manage this WordPress site: files, database, PHP, WP-CLI, content, plugins and themes. Access is per token and every call is logged.
- * Version: 1.5.3
+ * Version: 1.5.4
  * Requires at least: 5.7
  * Requires PHP: 7.4
  * Author: thang.me by me-toolkit.com
@@ -17,36 +17,52 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-define('AI_BRIDGE_VERSION', '1.5.3');
+define('AI_BRIDGE_VERSION', '1.5.4');
 define('AI_BRIDGE_DB_VERSION', '2');
 define('AI_BRIDGE_DIR', __DIR__ . '/');
 
-require_once AI_BRIDGE_DIR . 'includes/class-store.php';
-require_once AI_BRIDGE_DIR . 'includes/class-auth.php';
-require_once AI_BRIDGE_DIR . 'includes/class-logger.php';
-require_once AI_BRIDGE_DIR . 'includes/class-backup.php';
-require_once AI_BRIDGE_DIR . 'includes/class-paths.php';
-require_once AI_BRIDGE_DIR . 'includes/class-htaccess.php';
-require_once AI_BRIDGE_DIR . 'includes/class-tools.php';
-require_once AI_BRIDGE_DIR . 'includes/class-server.php';
-require_once AI_BRIDGE_DIR . 'includes/class-oauth.php';
-require_once AI_BRIDGE_DIR . 'includes/class-updater.php';
-require_once AI_BRIDGE_DIR . 'includes/tools-files.php';
-require_once AI_BRIDGE_DIR . 'includes/tools-database.php';
-require_once AI_BRIDGE_DIR . 'includes/tools-code.php';
-require_once AI_BRIDGE_DIR . 'includes/tools-wordpress.php';
+// Keep ordinary page views small. WordPress resolves class callbacks when their hooks run.
+spl_autoload_register(static function ($class) {
+    if (stripos($class, 'AI_Bridge_') !== 0) {
+        return;
+    }
+    $name = strtolower(substr($class, strlen('AI_Bridge_')));
+    if (in_array($name, ['admin', 'auth', 'backup', 'connect', 'htaccess', 'logger', 'oauth', 'paths', 'server', 'store', 'tools', 'updater'], true)) {
+        require_once AI_BRIDGE_DIR . 'includes/class-' . $name . '.php';
+    }
+});
+
+// Keep the Abilities API hooks available even when no MCP client is connected.
+add_action('ai_bridge_register_tools', 'ai_bridge_register_builtin_tools');
 require_once AI_BRIDGE_DIR . 'includes/tools-abilities.php';
-require_once AI_BRIDGE_DIR . 'includes/tools-site.php';
+
+function ai_bridge_register_builtin_tools()
+{
+    require_once AI_BRIDGE_DIR . 'includes/tools-files.php';
+    require_once AI_BRIDGE_DIR . 'includes/tools-database.php';
+    require_once AI_BRIDGE_DIR . 'includes/tools-code.php';
+    require_once AI_BRIDGE_DIR . 'includes/tools-wordpress.php';
+    require_once AI_BRIDGE_DIR . 'includes/tools-site.php';
+    ai_bridge_register_file_tools();
+    ai_bridge_register_database_tools();
+    ai_bridge_register_code_tools();
+    ai_bridge_register_wordpress_tools();
+    ai_bridge_register_site_tools();
+}
 
 if (is_admin()) {
-    require_once AI_BRIDGE_DIR . 'includes/class-connect.php';
-    require_once AI_BRIDGE_DIR . 'includes/class-admin.php';
     AI_Bridge_Admin::init();
+    if (is_multisite()) {
+        // Existing network-activated subsites may never have received an activation hook.
+        add_action('admin_init', 'ai_bridge_schedule_cleanup');
+    }
 }
 
 add_action('plugins_loaded', 'ai_bridge_maybe_upgrade');
 add_action('init', 'ai_bridge_load_textdomain');
-AI_Bridge_OAuth::init();
+if (isset($_GET['ai_bridge_oauth']) || strpos((string) ($_SERVER['REQUEST_URI'] ?? ''), '/.well-known/') !== false) {
+    AI_Bridge_OAuth::init();
+}
 AI_Bridge_Updater::init();
 add_action('rest_api_init', ['AI_Bridge_Server', 'register_routes']);
 add_action('rest_api_init', ['AI_Bridge_OAuth', 'register_routes']);
@@ -75,6 +91,7 @@ function ai_bridge_maybe_upgrade()
 {
     if (get_option('ai_bridge_db_version') !== AI_BRIDGE_DB_VERSION) {
         ai_bridge_install();
+        ai_bridge_schedule_cleanup();
     }
 }
 
@@ -82,6 +99,11 @@ function ai_bridge_activate()
 {
     ai_bridge_install();
     add_option('ai_bridge_enabled', '0');
+    ai_bridge_schedule_cleanup();
+}
+
+function ai_bridge_schedule_cleanup()
+{
     if (!wp_next_scheduled('ai_bridge_daily')) {
         wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', 'ai_bridge_daily');
     }

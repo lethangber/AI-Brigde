@@ -6,7 +6,7 @@ if (!defined('ABSPATH')) {
 
 /**
  * The "Connect your AI tool" wizard. Snippets are built in the browser from the catalog in connect.js,
- * so a secret created on this page is only ever rendered once and is never stored in the page's URL.
+ * and the creating tab receives the credential directly from the authenticated POST.
  */
 class AI_Bridge_Connect
 {
@@ -14,19 +14,6 @@ class AI_Bridge_Connect
     {
         $host = (string) wp_parse_url(home_url(), PHP_URL_HOST);
         return 'ai-bridge-' . trim((string) preg_replace('/[^a-z0-9]+/', '-', strtolower($host)), '-');
-    }
-
-    public static function store_secret($method, $header, $note = '')
-    {
-        set_transient('ai_bridge_secret_' . get_current_user_id(), compact('method', 'header', 'note'), 2 * MINUTE_IN_SECONDS);
-    }
-
-    private static function take_secret()
-    {
-        $key = 'ai_bridge_secret_' . get_current_user_id();
-        $secret = get_transient($key);
-        delete_transient($key);
-        return is_array($secret) ? $secret : null;
     }
 
     public static function render()
@@ -38,7 +25,6 @@ class AI_Bridge_Connect
             'name' => self::server_name(),
             'tool' => $tool,
             'method' => $method,
-            'secret' => self::take_secret(),
             'skillUrl' => plugins_url('skill/SKILL.md', AI_BRIDGE_DIR . 'ai-bridge.php'),
             'enabled' => AI_Bridge_Auth::is_enabled(),
             'secure' => AI_Bridge_Auth::transport_is_secure(),
@@ -46,6 +32,9 @@ class AI_Bridge_Connect
             'i18n' => [
                 'universalLabel' => __('Any AI app (one prompt for all)', 'ai-bridge'),
                 'checking' => __('Checking…', 'ai-bridge'),
+                'creating' => __('Creating credential…', 'ai-bridge'),
+                'createFailed' => __('Could not confirm creation. Check Connections or Users → Profile before retrying.', 'ai-bridge'),
+                'manualHeader' => __('Set this HTTP header in your client’s private settings.', 'ai-bridge'),
                 'connected' => __('Connected. The server accepted your credential.', 'ai-bridge'),
                 'connectedAlt' => __('Connected via X-AI-Bridge-Token. Your host strips the Authorization header — configuration below has been switched to X-AI-Bridge-Token.', 'ai-bridge'),
                 'copied' => __('Copied', 'ai-bridge'),
@@ -95,7 +84,6 @@ class AI_Bridge_Connect
 
             <form id="aib-form-token" method="post" action="<?php echo esc_url($post_url); ?>" hidden>
                 <input type="hidden" name="action" value="ai_bridge_create_token">
-                <input type="hidden" name="tool" value="">
                 <?php if ($network_context) : ?><input type="hidden" name="network" value="1"><?php endif; ?>
                 <?php wp_nonce_field('ai_bridge_create_token'); ?>
                 <table class="form-table" role="presentation">
@@ -110,7 +98,7 @@ class AI_Bridge_Connect
                             <option value="content"><?php esc_html_e('Content: read, plus posts, pages and media', 'ai-bridge'); ?></option>
                             <option value="full"><?php esc_html_e('Full: everything, including files, SQL writes and PHP', 'ai-bridge'); ?></option>
                         </select>
-                        <p class="description"><?php esc_html_e('SQL queries require Full access because database rows can contain password hashes and API keys. Read and Content can still see private posts and their metadata.', 'ai-bridge'); ?></p></td>
+                        <p class="description"><?php esc_html_e('Read and Content can see private posts, metadata and email addresses. Content can also moderate comments and clear caches. SQL queries require Full access.', 'ai-bridge'); ?></p></td>
                     </tr>
                     <tr>
                         <th><label for="aib-days"><?php esc_html_e('Expires after (days)', 'ai-bridge'); ?></label></th>
@@ -123,7 +111,6 @@ class AI_Bridge_Connect
 
             <form id="aib-form-app-password" method="post" action="<?php echo esc_url($post_url); ?>" hidden>
                 <input type="hidden" name="action" value="ai_bridge_create_app_password">
-                <input type="hidden" name="tool" value="">
                 <?php if ($network_context) : ?><input type="hidden" name="network" value="1"><?php endif; ?>
                 <?php wp_nonce_field('ai_bridge_create_app_password'); ?>
                 <?php if ($app_passwords_ok) : ?>
@@ -141,7 +128,7 @@ class AI_Bridge_Connect
                 <p id="aib-alt-header-box" hidden><label><input type="checkbox" id="aib-alt-header"> <?php esc_html_e('Use X-AI-Bridge-Token header (for hosts that strip Authorization)', 'ai-bridge'); ?></label></p>
                 <div id="aib-prompt-box" hidden>
                     <h3><?php esc_html_e('Paste into your AI app', 'ai-bridge'); ?></h3>
-                    <p id="aib-prompt-warning" hidden><?php esc_html_e('This prompt shares the secret with your AI agent and its provider. To keep it private, use the manual configuration below.', 'ai-bridge'); ?></p>
+                    <p id="aib-prompt-warning" hidden><?php esc_html_e('The prompt uses a placeholder. Enter the real credential privately using the manual configuration below. Keep it out of chat and version control.', 'ai-bridge'); ?></p>
                     <div class="aib-code" id="aib-prompt"></div>
                     <button type="button" class="button button-primary" data-copy="aib-prompt"><?php esc_html_e('Copy prompt', 'ai-bridge'); ?></button>
                 </div>

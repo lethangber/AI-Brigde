@@ -4,9 +4,9 @@ WordPress plugin and MCP server. It lets AI agents such as Claude Code and Curso
 
 ## Install
 
-1. Zip the `ai-bridge` folder (or use `dist/ai-bridge.zip`) and upload it under **Plugins → Add New**.
-2. Open **AI Bridge** in wp-admin, turn the server on, and create a token.
-3. Keep **Any AI app** to get one prompt that works in every app, or pick an app for its exact configuration. Paste the prompt into the app: it recognises which app it is, configures itself, checks the connection and installs the agent skill where the app supports skills.
+1. Zip the `ai-bridge` folder or use the ZIP for the desired version. Upload it under **Plugins → Add New**.
+2. Open **AI Bridge** in wp-admin and turn the server on. Use OAuth when your app supports it.
+3. Keep **Any AI app** for general instructions or pick your app for its exact configuration. Token and Application Password prompts contain `REPLACE_LOCALLY`. Copy the real value from **Manual configuration** into your client’s private settings. Keep the manual configuration out of chat and version control.
 
 ## Connection methods
 
@@ -40,8 +40,8 @@ git push origin v1.0.1
 
 | Scope | Can do |
 | --- | --- |
-| `read` | Inspect files except secrets, SQL (Full scope), list posts, users, plugins and themes |
-| `content` | `read`, plus create, edit and delete posts and pages, and upload media |
+| `read` | Inspect non-secret files, private posts, metadata, comments, user and commenter email addresses, plugins and themes |
+| `content` | `read`, plus manage posts, pages, terms and media, moderate comments and clear caches |
 | `full` | Everything: write any file, change the database, run PHP and WP-CLI, install plugins and themes, read secrets |
 
 SQL queries require `full`, because database rows can expose password hashes and API keys stored in options.
@@ -61,7 +61,8 @@ Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Br
 ## Safeguards
 
 - The server is off until an administrator turns it on. Add `define('AI_BRIDGE_DISABLE', true);` to wp-config.php to force it off, or `AI_BRIDGE_DISABLE_PHP_EXEC` / `AI_BRIDGE_DISABLE_WP_CLI` (also available in **Settings**) to disable arbitrary code execution even for Full tokens.
-- Only token hashes are stored. Tokens can expire and be revoked, and they work only on the MCP route.
+- The credential table stores token hashes. OAuth retries can briefly recover an encrypted token pair. The wizard delivers a manual credential to the creating tab in a single non-cacheable response. If that response is lost, check **Connections** or **Users → Profile** and revoke the unused credential before trying again.
+- **Revoke all** covers AI Bridge tokens and OAuth connections. Revoke WordPress Application Passwords separately under **Users → Profile**.
 - HTTPS is required, except on local sites.
 - File tools back up before changing or deleting a file (kept 14 days) and refuse PHP with a syntax error.
 - `htaccess_write`, `file_write` and `file_edit` test each `.htaccess` change by calling the home page and the MCP route, and put the old file back if either gets worse.
@@ -91,6 +92,37 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 - `cache_clear` does not reach host or CDN caches (Cloudflare, Varnish) unless a supported plugin manages them.
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.5.4
+
+- Load MCP tool modules only when the registry is used. Keep normal page views free of OAuth and REST handlers unless requested. The admin header loads a count outside **Connections**.
+- Load backup diffs on demand and limit each side to 64 KiB. Check the full archive and its metadata before changing a file. Pruning and removal match the backup filename format. Use a dedicated private `AI_BRIDGE_BACKUP_DIR` per site if you configure one, since another site can use the same filename format.
+- Inspect selected tables once per export. Verify the snapshot, writes and final file size before publishing the SQL dump. Exports warn about tables outside the InnoDB snapshot and reject views.
+- Stream remote media with the [WordPress HTTP response size limit](https://developer.wordpress.org/reference/classes/wp_http/request/) and check the downloaded file. Reject MCP batches above 16 messages before running any tools. The `ai_bridge_max_batch_size` filter adjusts that limit.
+- Return manual credentials directly to the creating tab. Check revocation results, reject unknown access levels, and consume each authorization code once. Publish OAuth retry data before committing a token rotation on transactional tables.
+- Keep manual credentials out of [WordPress transients](https://developer.wordpress.org/reference/functions/set_transient/), which can be backed by the options table or an object cache. Keep raw PHP, WP-CLI and SQL query error details in tool responses and out of the activity log.
+- Require the exact GitHub repository, release tag, ZIP and matching SHA-256 file for updates. Use the [WordPress download filter](https://developer.wordpress.org/reference/hooks/upgrader_pre_download/) to stop unverified updates. The checksum and ZIP share a publisher. Protect release access accordingly.
+
+### Measuring startup
+
+Run `php -d opcache.enable_cli=0 tests/bootstrap-unit.php --measure` in a fresh process for each sample. The fixture simulates a normal frontend request using stubbed WordPress hooks, with shared abilities disabled. It excludes core, theme, database and network time.
+
+| Median of 31 alternating runs on PHP 8.2.37 | 1.5.3 | 1.5.4 |
+| --- | ---: | ---: |
+| PHP files loaded by the plugin | 17 | 3 |
+| PHP heap increase in bytes | 1,376,992 | 95,912 |
+| Plugin startup in milliseconds | 5.49 | 0.54 |
+
+These are local measurements of plugin startup with CLI OPcache disabled. Check page latency on the target hosting configuration separately.
+
+For a separate HTTP check, a fresh local WordPress 7.2 site ran Apache, PHP 8.2.37 with OPcache enabled and MariaDB 11. The test switched between the two installed ZIP builds on the same site, alternated their order, warmed each build with six requests and measured 40 anonymous homepage requests per build. The MCP server was off. The following medians include the instrumentation used for both builds.
+
+| Homepage measurement | 1.5.3 | 1.5.4 |
+| --- | ---: | ---: |
+| Loopback HTTP request | 36.56 ms | 34.81 ms |
+| Plugin loading interval from `muplugins_loaded` to `plugin_loaded` | 2.27 ms | 0.52 ms |
+| Peak PHP memory in bytes | 5,253,456 | 4,792,616 |
+| Database queries | 25 | 25 |
 
 ## 1.5.3
 
@@ -150,11 +182,7 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 Standalone regression checks (PHP 7.4+, Node and Playwright with Microsoft Edge installed):
 
 ```sh
-php tests/oauth-unit.php
-php tests/htaccess-unit.php
-php tests/abilities-unit.php
-php tests/store-unit.php
-php tests/site-unit.php
+for test in tests/*-unit.php; do php "$test" || exit 1; done
 node tests/connect-ui.mjs
 ```
 
@@ -162,7 +190,7 @@ Set `PHP_BINARY` and `PLAYWRIGHT_MODULE` if these are outside PATH/local depende
 
 ## Test
 
-Needs Docker and Node. This creates a throwaway site, runs `tests/e2e.mjs`, and deletes it.
+Needs Docker Compose. This creates a throwaway WordPress site with MariaDB and a Node client on a private network, runs `tests/e2e.mjs`, and deletes the test environment. Set `KEEP=1` for local browser debugging on port 8089.
 
 ```bash
 sh tests/run.sh

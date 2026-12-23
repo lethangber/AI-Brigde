@@ -386,8 +386,8 @@ class AI_Bridge_OAuth
         $target = wp_parse_url($redirect_uri);
         $destination = $target['host'] ?? (($target['scheme'] ?? '') . '://');
         $scopes = [
-            'read' => __('Read: inspect site content and non-secret files', 'ai-bridge'),
-            'content' => __('Content: read, plus posts, pages and media', 'ai-bridge'),
+            'read' => __('Read: inspect content including private posts, metadata, email addresses and non-secret files', 'ai-bridge'),
+            'content' => __('Content: Read access plus editing posts, pages, media and terms, moderating comments and clearing caches', 'ai-bridge'),
             'full' => __('Full: everything, including files, SQL writes and PHP', 'ai-bridge'),
         ];
         $keep = ['client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'resource'];
@@ -475,11 +475,10 @@ code{word-break:break-all}
         $code = (string) $request->get_param('code');
         $key = 'ai_bridge_code_' . AI_Bridge_Auth::hash($code);
         $stored = get_transient($key);
-        if (!is_array($stored)) {
+        // Two workers can read the same code. Only the one that removes it may continue.
+        if (!is_array($stored) || !delete_transient($key)) {
             return self::token_error('invalid_grant', 'The code is invalid or has expired.');
         }
-        // Single use, whatever happens next.
-        delete_transient($key);
 
         if (!hash_equals($stored['client_id'], (string) $request->get_param('client_id'))
             || !hash_equals($stored['redirect_uri'], (string) $request->get_param('redirect_uri'))) {
@@ -590,21 +589,21 @@ code{word-break:break-all}
             'refresh_hash' => $new_refresh_hash,
             'expires' => $now + $access_ttl,
             'refresh_expires' => $now + $refresh_ttl,
-        ]);
+        ], static function () use ($row, $raw_refresh, $hash, $old_access_hash, $tokens, $new_refresh_hash, $now) {
+            self::store_rotation_grace($row, $raw_refresh, $hash, $old_access_hash, $tokens, $new_refresh_hash, $now);
+        });
+        if ($rotated === null) {
+            return self::token_error('temporarily_unavailable', 'Could not save the refreshed credential. Try again later.', 503);
+        }
         if (!$rotated) {
             // Another concurrent request rotated this refresh token between our SELECT and UPDATE.
             $grace_response = self::try_refresh_grace($raw_refresh, $hash, $client_id);
-            if ($grace_response === null) {
-                usleep(50000);
-                $grace_response = self::try_refresh_grace($raw_refresh, $hash, $client_id);
-            }
             if ($grace_response !== null) {
                 return $grace_response;
             }
             return self::token_error('invalid_grant', 'The refresh token is not valid.');
         }
 
-        self::store_rotation_grace($row, $raw_refresh, $hash, $old_access_hash, $tokens, $new_refresh_hash, $now);
         AI_Bridge_Store::touch_client($row['client_id'], $now);
 
         return self::token_response($tokens, $row['scope'], $access_ttl);
@@ -635,10 +634,15 @@ code{word-break:break-all}
             }
         }
 
+        // Rotation can keep in-flight requests alive, but cannot revive an expired access token.
+        if (!empty($row['expires'])) {
+            $access_grace = min($access_grace, (int) $row['expires'] - $now);
+        }
         if ($access_grace > 0 && $old_access_hash !== '') {
             $akey = 'ai_bridge_grace_access_' . $old_access_hash;
             set_transient($akey, [
                 'credential_id' => $row['id'],
+                'new_refresh_hash' => $new_refresh_hash,
                 'expires' => $now + $access_grace,
             ], $access_grace);
             $tracked[] = $akey;
@@ -763,19 +767,18 @@ code{word-break:break-all}
     public static function handle_revoke(WP_REST_Request $request)
     {
         $hash = AI_Bridge_Auth::hash((string) $request->get_param('token'));
-        $row = AI_Bridge_Store::find_by_token_hash($hash) ?: AI_Bridge_Store::find_by_refresh_hash($hash);
-        if (!$row && function_exists('get_transient')) {
+        $id = AI_Bridge_Store::oauth_id_for_revocation($hash);
+        if ($id === null && function_exists('get_transient')) {
             $grace = get_transient('ai_bridge_grace_refresh_' . $hash);
             if (!is_array($grace)) {
                 $grace = get_transient('ai_bridge_grace_access_' . $hash);
             }
             if (is_array($grace) && !empty($grace['credential_id'])) {
-                $row = AI_Bridge_Store::find_by_id($grace['credential_id']);
+                $id = AI_Bridge_Store::oauth_id_for_revocation($hash, $grace['credential_id']);
             }
         }
-        if ($row && $row['kind'] === 'oauth') {
-            self::clear_grace_for_credential($row['id']);
-            AI_Bridge_Store::delete_credential($row['id']);
+        if ($id === false || ($id !== null && !AI_Bridge_Auth::revoke($id))) {
+            return self::token_error('temporarily_unavailable', 'Could not revoke the credential. Try again later.', 503);
         }
         // RFC 7009: the answer is the same for tokens that do not exist.
         return new WP_REST_Response(null, 200);

@@ -228,20 +228,21 @@ $pkg_url = 'https://github.com/' . AI_Bridge_Updater::REPOSITORY . '/releases/do
 $sha_url = 'https://github.com/' . AI_Bridge_Updater::REPOSITORY . '/releases/download/v2.0.0/ai-bridge.zip.sha256';
 $GLOBALS['fake_zip_bytes'] = 'fake-ai-bridge-zip-content';
 $good_sha = hash('sha256', $GLOBALS['fake_zip_bytes']);
-$GLOBALS['http_handler'] = static function ($url) use ($pkg_url, $sha_url, $good_sha) {
+$fixture_release = [
+    'tag_name' => 'v2.0.0',
+    'html_url' => 'https://github.com/lethangber/AI-Brigde/releases/tag/v2.0.0',
+    'body' => 'Release notes',
+    'assets' => [
+        ['name' => 'ai-bridge.zip', 'browser_download_url' => $pkg_url],
+        ['name' => 'ai-bridge.zip.sha256', 'browser_download_url' => $sha_url],
+    ],
+];
+$GLOBALS['http_handler'] = static function ($url) use (&$fixture_release, $sha_url, $good_sha) {
     if (strpos($url, 'api.github.com') !== false) {
-        return ['response' => ['code' => 200], 'body' => json_encode([
-            'tag_name' => 'v2.0.0',
-            'html_url' => 'https://github.com/lethangber/AI-Brigde/releases/tag/v2.0.0',
-            'body' => 'Release notes',
-            'assets' => [
-                ['name' => 'ai-bridge.zip', 'browser_download_url' => $pkg_url],
-                ['name' => 'ai-bridge.zip.sha256', 'browser_download_url' => $sha_url],
-            ],
-        ])];
+        return ['response' => ['code' => 200], 'body' => json_encode($fixture_release)];
     }
     if ($url === $sha_url) {
-        return ['response' => ['code' => 200], 'body' => ($GLOBALS['serve_sha'] ?? $good_sha) . "  ai-bridge.zip\n"];
+        return ['response' => ['code' => $GLOBALS['checksum_status'] ?? 200], 'body' => $GLOBALS['checksum_body'] ?? $good_sha . "  ai-bridge.zip\n"];
     }
     return new WP_Error('unexpected_url', $url);
 };
@@ -254,9 +255,63 @@ $verified_tmp = AI_Bridge_Updater::verify_download(false, $pkg_url, null);
 check(is_string($verified_tmp) && is_file($verified_tmp), 'Updater accepts package with matching SHA-256');
 @unlink($verified_tmp);
 
-$GLOBALS['serve_sha'] = str_repeat('0', 64);
+$GLOBALS['checksum_body'] = str_repeat('0', 64) . "  ai-bridge.zip\n";
 $tampered = AI_Bridge_Updater::verify_download(false, $pkg_url, null);
 check(is_wp_error($tampered) && $tampered->code === 'checksum_mismatch', 'Updater refuses package with mismatched SHA-256');
+foreach (['', 'not a checksum', $good_sha . "  other.zip\n", $good_sha . "\n" . $good_sha] as $body) {
+    $GLOBALS['checksum_body'] = $body;
+    $bad = AI_Bridge_Updater::verify_download(false, $pkg_url, null);
+    check(is_wp_error($bad) && $bad->code === 'checksum_invalid', 'Malformed, ambiguous or differently named checksum file is refused');
+}
+unset($GLOBALS['checksum_body']);
+$GLOBALS['checksum_status'] = 503;
+$unavailable = AI_Bridge_Updater::verify_download(false, $pkg_url, null);
+check(is_wp_error($unavailable) && $unavailable->code === 'checksum_fetch_failed', 'Unavailable checksum stops an update');
+unset($GLOBALS['checksum_status']);
+
+$existing = $tmp_root . '/previous-download.zip';
+file_put_contents($existing, $GLOBALS['fake_zip_bytes']);
+check(AI_Bridge_Updater::verify_download($existing, $pkg_url, null) === $existing, 'A verified pre-downloaded path is reused');
+file_put_contents($existing, 'different');
+$bad_path = AI_Bridge_Updater::verify_download($existing, $pkg_url, null);
+check(is_wp_error($bad_path) && $bad_path->code === 'checksum_mismatch' && is_file($existing), 'Reject an invalid pre-download without deleting a file owned by another filter');
+check(is_wp_error(AI_Bridge_Updater::verify_download($tmp_root . '/missing.zip', $pkg_url, null)), 'Missing pre-downloaded package is refused');
+$prior_error = new WP_Error('prior_error');
+check(AI_Bridge_Updater::verify_download($prior_error, $pkg_url, null) === $prior_error, 'Previous upgrader errors are preserved');
+
+$other_url = 'https://example.test/ai-bridge.zip';
+$target = ['type' => 'plugin', 'plugin' => AI_Bridge_Updater::basename()];
+check(is_wp_error(AI_Bridge_Updater::verify_download(false, $other_url, null, $target)), 'Explicit AI Bridge upgrade refuses a foreign package');
+check(AI_Bridge_Updater::verify_download(false, $other_url, null) === false
+    && AI_Bridge_Updater::verify_download($existing, $other_url, null, ['plugin' => 'other/plugin.php']) === $existing
+    && AI_Bridge_Updater::verify_download(false, $pkg_url, null, ['type' => 'translation']) === false, 'Unrelated upgrades are untouched');
+check(is_wp_error(AI_Bridge_Updater::verify_download(false, str_replace('v2.0.0', 'v1.9.9', $pkg_url), null)), 'Stale package URL is refused');
+
+$cached = get_site_transient(AI_Bridge_Updater::CACHE_KEY);
+unset($cached['release']['checksum_url']);
+set_site_transient(AI_Bridge_Updater::CACHE_KEY, $cached);
+check(AI_Bridge_Updater::latest() === null && is_wp_error(AI_Bridge_Updater::verify_download(false, $pkg_url, null)), 'Incomplete cached metadata cannot skip verification');
+$valid_release = $fixture_release;
+foreach ([
+    'missing checksum' => [$pkg_url, null],
+    'wrong checksum tag' => [$pkg_url, str_replace('v2.0.0', 'v2.0.1', $sha_url)],
+    'wrong package tag' => [str_replace('v2.0.0', 'v2.0.1', $pkg_url), $sha_url],
+    'wrong repository' => [$pkg_url, str_replace('lethangber', 'other', $sha_url)],
+    'wrong package filename' => [$pkg_url . '.other', $sha_url],
+    'malformed tag' => [$pkg_url, $sha_url, 'v2.0.0/extra'],
+] as $case => $pair) {
+    $fixture_release = $valid_release;
+    $fixture_release['tag_name'] = $pair[2] ?? $valid_release['tag_name'];
+    $fixture_release['assets'][0]['browser_download_url'] = $pair[0];
+    if ($pair[1] === null) {
+        unset($fixture_release['assets'][1]);
+    } else {
+        $fixture_release['assets'][1]['browser_download_url'] = $pair[1];
+    }
+    AI_Bridge_Updater::clear_cache();
+    $stale = AI_Bridge_Updater::inject_update(clone $tr);
+    check(!isset($stale->response[AI_Bridge_Updater::basename()]) && is_wp_error(AI_Bridge_Updater::verify_download(false, $pkg_url, null)), 'Updater refuses release with ' . $case);
+}
 
 // 10. MCP Server protocol 2025-11-25, MCP-Protocol-Version header, notification filter cleanup, response cap
 $server_test = <<<'PHP'

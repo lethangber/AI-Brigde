@@ -11,8 +11,6 @@ class AI_Bridge_Auth {
 }
 function get_current_user_id() { return 1; }
 function wp_get_current_user() { return (object) ['ID' => 1]; }
-function get_transient($key) { return ['method' => 'token', 'header' => 'Bearer fixture-only']; }
-function delete_transient($key) {}
 function wp_unslash($s) { return $s; }
 function sanitize_key($s) { return $s; }
 function home_url() { return 'https://example.test'; }

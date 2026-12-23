@@ -43,6 +43,7 @@ function is_wp_error($thing) { return $thing instanceof WP_Error; }
 
 require AI_BRIDGE_DIR . 'includes/class-tools.php';
 require AI_BRIDGE_DIR . 'includes/tools-site.php';
+add_action('ai_bridge_register_tools', 'ai_bridge_register_site_tools');
 
 function check($condition, $label) {
     if (!$condition) {

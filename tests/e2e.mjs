@@ -52,6 +52,9 @@ r = await rpc('nope', {}, fullToken);
 check('unknown method -> -32601', r.json?.error?.code === -32601, r.text);
 r = await post([{ jsonrpc: '2.0', id: 'a', method: 'ping' }, { jsonrpc: '2.0', id: 'b', method: 'ping' }], fullToken);
 check('batch', Array.isArray(r.json) && r.json.length === 2, r.text);
+const tooMany = Array.from({ length: 17 }, (_, id) => ({ jsonrpc: '2.0', id, method: 'ping' }));
+r = await post(tooMany, fullToken);
+check('oversized batch is rejected before dispatch', r.status === 413 && r.json?.error?.code === -32600, r.status);
 const getRes = await fetch(endpoint, { headers: { Authorization: `Bearer ${fullToken}` } });
 check('GET -> 405', getRes.status === 405, getRes.status);
 
@@ -264,6 +267,8 @@ t = await tool('php_execute', { code: 'echo "out"; return get_bloginfo("name");'
 check('php_execute return and output', t.data?.output === 'out' && !!t.data.return, JSON.stringify(t));
 t = await tool('php_execute', { code: 'throw new Exception("boom");' });
 check('php_execute catches exceptions', t.isError === true && t.data?.success === false && t.data.exception.message === 'boom', JSON.stringify(t));
+t = await tool('db_query', { sql: `SELECT status, message FROM ${prefix}ai_bridge_log WHERE tool = 'php_execute' ORDER BY id DESC LIMIT 1` });
+check('PHP exception details stay out of the audit log', t.data?.rows?.[0]?.status === 'error' && !t.data.rows[0].message.includes('boom'));
 t = await tool('php_execute', { code: 'this is not php' });
 check('php_execute catches parse errors', t.isError === true && t.data?.success === false, JSON.stringify(t));
 t = await tool('php_execute', { code: 'echo $undefined_variable; return 1;' });
@@ -400,7 +405,9 @@ res = await exchange({ code, code_verifier: verifier });
 check('a code cannot be retried after a failure', res.status === 400);
 
 code = await getCode('content');
-res = await exchange({ code, code_verifier: verifier });
+const attempts = await Promise.all([exchange({ code, code_verifier: verifier }), exchange({ code, code_verifier: verifier })]);
+check('only one concurrent worker can exchange an authorization code', attempts.map(x => x.status).sort().join() === '200,400');
+res = attempts.find(x => x.status === 200) ?? attempts[0];
 const pair = await res.json();
 check('code exchange', res.status === 200 && pair.token_type === 'Bearer' && pair.scope === 'content' && !!pair.refresh_token, JSON.stringify(pair));
 res = await exchange({ code, code_verifier: verifier });
@@ -413,8 +420,15 @@ res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token
 check('refresh is bound to the client', res.status === 400);
 res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id, resource: 'https://other.example/mcp' });
 check('refresh refuses another resource without consuming the token', res.status === 400 && (await res.json()).error === 'invalid_target');
-res = await form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id });
+const refreshes = await Promise.all(Array.from({ length: 3 }, () =>
+  form(as.token_endpoint, { grant_type: 'refresh_token', refresh_token: pair.refresh_token, client_id: client.client_id })
+));
+res = refreshes[0];
 const pair2 = await res.json();
+for (const other of refreshes.slice(1)) {
+  const concurrent = await other.json();
+  check('parallel refreshes return the same pair', other.status === 200 && concurrent.access_token === pair2.access_token && concurrent.refresh_token === pair2.refresh_token, other.status);
+}
 check('refresh issues a new pair', res.status === 200 && pair2.access_token !== pair.access_token, JSON.stringify(pair2));
 r = await rpc('ping', {}, pair.access_token);
 check('old access token stays valid briefly during rotation grace window', r.status === 200, r.status);
@@ -441,17 +455,38 @@ page = await res.text();
 check('admin page renders the wizard', res.status === 200 && page.includes('assets/connect.js') && page.includes('window.AIB_CONNECT'), res.status);
 const tokenNonce = /value="ai_bridge_create_token">[\s\S]*?name="_wpnonce" value="([^"]+)"/.exec(page)?.[1];
 res = await form(`${site}/wp-admin/admin-post.php`, { action: 'ai_bridge_create_token', _wpnonce: tokenNonce, tool: 'cursor', label: 'UI', scope: 'read', expires_days: '1' }, { Cookie: cookie });
-check('admin creates a token', res.status === 302 && res.headers.get('location').includes('tool=cursor'), res.status);
-page = await (await fetch(res.headers.get('location'), { headers: { Cookie: cookie } })).text();
-const shown = /"header":"Bearer (aib_[0-9a-f]+)"/.exec(page)?.[1];
+check('admin creates a token via a no-store POST', res.status === 200 && /no-store/.test(res.headers.get('cache-control')), res.status);
+const createdToken = await res.json();
+const shown = /^Bearer (aib_[0-9a-f]+)$/.exec(createdToken.data?.header)?.[1];
 check('new token is handed to the wizard', !!shown, 'missing');
+const storedSecret = await tool('php_execute', { code: 'return get_transient("ai_bridge_secret_" . get_current_user_id()) !== false;' });
+check('no credential in a transient', storedSecret.data?.return === false);
 page = await (await fetch(adminPage, { headers: { Cookie: cookie } })).text();
-check('the secret is shown only once', !page.includes(shown) && page.includes('"secret":null'));
+check('the secret is absent on reload', !page.includes(shown) && !page.includes('"secret":'));
 check('the token from the wizard works', (await names(shown)).includes('site_info'));
+const appNonce = /value="ai_bridge_create_app_password">[\s\S]*?name="_wpnonce" value="([^"]+)"/.exec(page)?.[1];
+res = await form(`${site}/wp-admin/admin-post.php`, { action: 'ai_bridge_create_app_password', _wpnonce: appNonce }, { Cookie: cookie });
+const appResult = await res.json();
+check('wizard delivers an Application Password privately', res.status === 200 && /no-store/.test(res.headers.get('cache-control')) &&
+  appResult.data?.method === 'app-password' && /^Basic /.test(appResult.data?.header));
+const appStored = await tool('php_execute', { code: 'return get_transient("ai_bridge_secret_" . get_current_user_id()) !== false;' });
+check('no Application Password in a transient', appStored.data?.return === false);
+
+page = await (await fetch(adminPage + '&tab=backups', { headers: { Cookie: cookie } })).text();
+const previewNonce = /id="aib-file-backups"[^>]+data-nonce="([^"]+)"/.exec(page)?.[1];
+check('backup contents are not embedded in the list', !!previewNonce && !page.includes('<pre class="aib-diff">'));
+const previewArgs = { action: 'ai_bridge_preview_backup', id: backupId, _wpnonce: previewNonce };
+res = await form(`${site}/wp-admin/admin-post.php`, { ...previewArgs, _wpnonce: 'invalid' }, { Cookie: cookie });
+check('backup preview requires a nonce', res.status === 403, res.status);
+res = await form(`${site}/wp-admin/admin-post.php`, previewArgs, { Cookie: cookie });
+check('authenticated preview returns one diff on demand', res.status === 200 && /no-store/.test(res.headers.get('cache-control')) && typeof (await res.json()).data?.diff === 'string', res.status);
 
 // Updates from GitHub, with the API answer faked
 const fakeRelease = async (tag, assetUrl) => {
-  const body = JSON.stringify({ tag_name: tag, html_url: 'https://github.com/x', body: 'notes', assets: [{ name: 'ai-bridge.zip', browser_download_url: assetUrl }] });
+  const body = JSON.stringify({ tag_name: tag, html_url: 'https://github.com/x', body: 'notes', assets: [
+    { name: 'ai-bridge.zip', browser_download_url: assetUrl },
+    { name: 'ai-bridge.zip.sha256', browser_download_url: assetUrl + '.sha256' }
+  ] });
   const out = await tool('php_execute', { code: `
     AI_Bridge_Updater::clear_cache();
     $fake = static function ($pre, $args, $url) { return strpos($url, 'api.github.com') !== false ? ['response' => ['code' => 200, 'message' => 'OK'], 'headers' => [], 'body' => ${JSON.stringify(body).replace(/\$/g, '\\$')}, 'cookies' => []] : $pre; };

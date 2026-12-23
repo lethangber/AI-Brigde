@@ -4,7 +4,7 @@ if (!defined('ABSPATH')) {
     exit;
 }
 
-add_action('ai_bridge_register_tools', 'ai_bridge_register_file_tools');
+require_once __DIR__ . '/file-io.php';
 
 function ai_bridge_register_file_tools()
 {
@@ -113,31 +113,6 @@ function ai_bridge_php_syntax_error($path, $content)
         return sprintf('PHP syntax error on line %d: %s', $e->getLine(), $e->getMessage());
     }
     return null;
-}
-
-/**
- * Writes through a temporary file so a request never sees a half-written PHP file.
- *
- * @return true|WP_Error
- */
-function ai_bridge_atomic_write($path, $content)
-{
-    if (!is_dir(dirname($path)) && !wp_mkdir_p(dirname($path))) {
-        return new WP_Error('mkdir_failed', 'Could not create: ' . dirname($path));
-    }
-    $temp = $path . '.aib-' . bin2hex(random_bytes(4)) . '.tmp';
-    if (file_put_contents($temp, $content, LOCK_EX) === false) {
-        return new WP_Error('write_failed', 'Could not write: ' . $path);
-    }
-    @chmod($temp, is_file($path) ? (fileperms($path) & 0777) : 0644);
-    if (!@rename($temp, $path)) {
-        @unlink($temp);
-        return new WP_Error('write_failed', 'Could not replace: ' . $path);
-    }
-    if (function_exists('opcache_invalidate')) {
-        @opcache_invalidate($path, true);
-    }
-    return true;
 }
 
 function ai_bridge_file_list($args)
