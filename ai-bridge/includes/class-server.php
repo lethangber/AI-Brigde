@@ -134,6 +134,7 @@ class AI_Bridge_Server
             'instructions' => implode("\n", [
                 'You are connected to a live WordPress site: ' . home_url() . '.',
                 'Start with site_info. Prefer the dedicated tools (post_*, term_*, media_*, file_*, debug_log_read, rewrite_flush); use php_execute when none fits.',
+                'Before designing/restyling pages or authoring Gutenberg block content, call skill_get with name "design" or "gutenberg".',
                 'site_info.integrations names the SEO plugin, page builder, shop, cache and translation plugins. Change settings where those plugins keep them; for SEO fields, pass the listed post_meta keys to post_save.',
                 'Abilities that plugins register with the WordPress Abilities API (for example rank-math/... or woocommerce/...) run through ability_list, ability_get and ability_run.',
                 'After changing a page built with Elementor, call elementor_flush_css for it. After any visible change, call cache_clear, then page_check on the URL to confirm what visitors get.',

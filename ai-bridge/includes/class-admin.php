@@ -814,12 +814,14 @@ class AI_Bridge_Admin
         </div>
 
         <div class="aib-card">
-            <h2><?php esc_html_e('Agent skill', 'ai-bridge'); ?></h2>
-            <p><?php esc_html_e('Instructions that teach an AI app to work safely on this site: where SEO and builder settings live, how to undo changes, and how to check the result. The setup prompt asks apps that support Agent Skills to install it.', 'ai-bridge'); ?></p>
+            <h2><?php esc_html_e('Agent skills', 'ai-bridge'); ?></h2>
+            <p><?php esc_html_e('Focused guides that teach AI apps to operate safely, design cleanly and write valid Gutenberg blocks. Connected apps (including cloud clients) can load them automatically via the skill_get MCP tool, or you can download them below.', 'ai-bridge'); ?></p>
             <div class="aib-row">
-                <a class="button" href="<?php echo esc_url($skill_url); ?>" download="SKILL.md"><?php esc_html_e('Download SKILL.md', 'ai-bridge'); ?></a>
-                <span class="description"><?php esc_html_e('Save it as ~/.claude/skills/ai-bridge/SKILL.md (Claude Code) or ~/.codex/skills/ai-bridge/SKILL.md (Codex).', 'ai-bridge'); ?></span>
+                <a class="button" href="<?php echo esc_url($skill_url); ?>" download="SKILL.md"><?php esc_html_e('SKILL.md (Core)', 'ai-bridge'); ?></a>
+                <a class="button" href="<?php echo esc_url(plugins_url('skill/design.md', AI_BRIDGE_DIR . 'ai-bridge.php')); ?>" download="design.md"><?php esc_html_e('design.md (Web Design)', 'ai-bridge'); ?></a>
+                <a class="button" href="<?php echo esc_url(plugins_url('skill/gutenberg.md', AI_BRIDGE_DIR . 'ai-bridge.php')); ?>" download="gutenberg.md"><?php esc_html_e('gutenberg.md (Gutenberg)', 'ai-bridge'); ?></a>
             </div>
+            <p class="description"><?php esc_html_e('Optional full packs for local IDEs: npx skills add WordPress/agent-skills · npx skills add Leonxlnx/taste-skill --skill design-taste-frontend', 'ai-bridge'); ?></p>
         </div>
 
         <div class="aib-card">

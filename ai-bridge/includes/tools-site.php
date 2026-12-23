@@ -18,6 +18,10 @@ function ai_bridge_register_site_tools()
         'url' => ['type' => 'string', 'minLength' => 1, 'description' => 'Full URL, or a path such as /about/.'],
         'user_agent' => ['type' => 'string', 'description' => 'Default: a desktop browser. "googlebot" uses Googlebot\'s smartphone agent.'],
     ], ['url'], 'ai_bridge_page_check', false, true, true, true);
+
+    AI_Bridge_Tools::add('skill_get', 'read', 'Read an on-demand agent skill bundled with AI Bridge ("core", "design", or "gutenberg"). Omit name to list available skills. Call "design" before designing or restyling pages/landing pages, and "gutenberg" before authoring or editing serialized Gutenberg block markup or theme.json.', [
+        'name' => ['type' => 'string', 'description' => 'Skill name: "core", "design", or "gutenberg". Omit or pass "list" to list available skills.'],
+    ], [], 'ai_bridge_skill_get', false, true, true, false);
 }
 
 /**
@@ -361,4 +365,94 @@ function ai_bridge_page_facts($html, $base_url)
         $facts['links'][$host === $base_host ? 'internal' : 'external']++;
     }
     return $facts;
+}
+
+/**
+ * Built-in on-demand agent skills shipped under skill/.
+ *
+ * @return array<string, array{title: string, description: string, path: string}>
+ */
+function ai_bridge_skill_registry()
+{
+    $dir = defined('AI_BRIDGE_DIR') ? AI_BRIDGE_DIR . 'skill/' : dirname(__DIR__) . '/skill/';
+    $skills = [
+        'core' => [
+            'title' => 'AI Bridge Core Workflow',
+            'description' => 'Live WordPress MCP workflow, safety rules, backups and verification.',
+            'path' => $dir . 'SKILL.md',
+        ],
+        'design' => [
+            'title' => 'WordPress Web Design & Anti-AI-Slop',
+            'description' => 'Art direction, brand alignment, responsive craft and anti-AI-slop rules for designing or restyling WordPress pages.',
+            'path' => $dir . 'design.md',
+        ],
+        'gutenberg' => [
+            'title' => 'WordPress Gutenberg & theme.json',
+            'description' => 'Valid serialized block markup, theme.json presets and Block Recovery prevention.',
+            'path' => $dir . 'gutenberg.md',
+        ],
+    ];
+
+    $filtered = apply_filters('ai_bridge_skills', $skills);
+    return is_array($filtered) ? $filtered : $skills;
+}
+
+/**
+ * List or read an allowlisted built-in agent skill.
+ */
+function ai_bridge_skill_get(array $args)
+{
+    $skills = ai_bridge_skill_registry();
+    $raw_name = $args['name'] ?? '';
+    if ($raw_name !== '' && !is_string($raw_name)) {
+        return new WP_Error('invalid_skill_name', 'Skill name must be a string.');
+    }
+    $name = strtolower(trim($raw_name));
+
+    if ($name === '' || $name === 'list') {
+        $list = [];
+        foreach ($skills as $slug => $meta) {
+            if (!is_string($slug) || !is_array($meta)) {
+                continue;
+            }
+            $path = isset($meta['path']) && is_string($meta['path']) ? $meta['path'] : '';
+            $bytes = ($path !== '' && is_file($path) && is_readable($path)) ? (int) filesize($path) : 0;
+            $list[] = [
+                'name' => $slug,
+                'title' => isset($meta['title']) && is_string($meta['title']) ? $meta['title'] : $slug,
+                'description' => isset($meta['description']) && is_string($meta['description']) ? $meta['description'] : '',
+                'bytes' => $bytes,
+            ];
+        }
+        return [
+            'skills' => $list,
+            'usage' => 'Call skill_get with name ("core", "design", or "gutenberg") to load full instructions.',
+        ];
+    }
+
+    if (!isset($skills[$name]) || !is_array($skills[$name])) {
+        return new WP_Error(
+            'unknown_skill',
+            sprintf('Unknown skill "%s". Available skills: %s.', $name, implode(', ', array_keys($skills)))
+        );
+    }
+
+    $meta = $skills[$name];
+    $path = isset($meta['path']) && is_string($meta['path']) ? $meta['path'] : '';
+    if ($path === '' || !is_file($path) || !is_readable($path)) {
+        return new WP_Error('skill_unreadable', sprintf('Skill "%s" file is missing or unreadable.', $name));
+    }
+
+    $content = file_get_contents($path);
+    if ($content === false) {
+        return new WP_Error('skill_unreadable', sprintf('Could not read skill "%s".', $name));
+    }
+
+    return [
+        'name' => $name,
+        'title' => isset($meta['title']) && is_string($meta['title']) ? $meta['title'] : $name,
+        'description' => isset($meta['description']) && is_string($meta['description']) ? $meta['description'] : '',
+        'bytes' => strlen($content),
+        'content' => $content,
+    ];
 }

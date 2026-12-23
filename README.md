@@ -53,7 +53,7 @@ SQL queries require `full`, because database rows can expose password hashes and
 - **Database:** `db_tables` `db_describe` `db_query` `db_execute` `db_export` `db_search_replace`
 - **Code:** `php_execute` `wp_cli` `runtime_info` `elementor_flush_css`
 - **WordPress:** `site_info` `post_list` `post_get` `post_save` `post_delete` `term_list` `term_save` `term_delete` `media_list` `media_update` `media_upload` `media_sideload` `comment_list` `comment_update` `cron_list` `transient_delete` `user_list` `option_get` `option_set` `plugin_list` `plugin_install` `plugin_toggle` `plugin_update` `plugin_delete` `theme_list` `theme_install` `theme_switch` `rewrite_flush`
-- **Site checks:** `cache_clear` `page_check`
+- **Site checks & skills:** `cache_clear` `page_check` `skill_get`
 - **Abilities** (WordPress 6.9+): `ability_list` `ability_get` `ability_run`
 
 Other plugins can add tools on the `ai_bridge_register_tools` action with `AI_Bridge_Tools::add()`.
@@ -91,6 +91,12 @@ Agent skills work best when they learn the site from AI Bridge instead of hard-c
 - `cache_clear` does not reach host or CDN caches (Cloudflare, Varnish) unless a supported plugin manages them.
 - Dynamic client registration retains at most 200 clients and evicts the oldest by activity. Sustained registrations can displace clients before their next sign-in. Protect the registration endpoint at the edge if it receives abusive traffic.
 - Read access filters common secret filenames, rather than proving that every readable file is free of secrets. Custom configuration files may contain credentials; only grant access to trusted clients.
+
+## 1.5.3
+
+- **Built-in on-demand agent skills:** Bundle lightweight WordPress-ready `ai-bridge/skill/design.md` (art direction, brand alignment, responsive craft & anti-AI-slop rules adapted from Taste Skill MIT) and `ai-bridge/skill/gutenberg.md` (valid serialized Gutenberg block markup, `theme.json` presets & Block Recovery prevention distilled from WordPress Agent Skills GPL-2.0-or-later).
+- **New MCP tool `skill_get` (`scope: read`):** Allow cloud and local AI clients to list or load `core`, `design`, or `gutenberg` on demand via a strict allowlist (filterable via `ai_bridge_skills`, blocking path traversal), with `initialize.instructions` hinting when to load them.
+- **Settings UI:** Add download links for `SKILL.md`, `design.md` and `gutenberg.md` plus optional upstream `npx skills add` hints under **Settings → Agent skills**.
 
 ## 1.5.2
 

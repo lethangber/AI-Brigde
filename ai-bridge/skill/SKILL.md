@@ -24,6 +24,15 @@ The MCP server is a live site. Every change is immediately public unless you sav
 - Database: call `db_export` on the tables before `db_execute` or `db_search_replace`. Never search and replace serialized data with raw SQL; use `db_search_replace` (defaults to `dry_run: true`) or `wp_cli` `search-replace`.
 - Editing a theme's `functions.php` or a plugin file runs on every request. Keep edits small and call `page_check` on the home page after each one; if a non-probed route breaks, restore the backup via `backup_restore` or the wp-admin Backups tab.
 
+## Built-in skills
+
+For specialized workflows, call `skill_get` on demand instead of guessing:
+
+- `skill_get(name="design")` — web design, art direction, brand alignment, responsive craft and anti-AI-slop rules (before building or restyling pages/landing pages).
+- `skill_get(name="gutenberg")` — valid serialized Gutenberg block markup, `theme.json` tokens and Block Recovery prevention (before writing or editing block content).
+
+Local IDE users can optionally install the full upstream packs: `npx skills add WordPress/agent-skills` and `npx skills add Leonxlnx/taste-skill --skill design-taste-frontend`.
+
 ## Verify
 
 After a change, call `page_check` on the affected URL. It returns the status, redirects, cache headers, title, description, robots, canonical, H1, hreflang, Open Graph and JSON-LD types, so you can confirm the visitor sees the change. Pass `user_agent: "googlebot"` to see what Google gets.
